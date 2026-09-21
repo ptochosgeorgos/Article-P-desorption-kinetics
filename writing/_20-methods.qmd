@@ -307,7 +307,7 @@ if (knitr::is_latex_output()) {
   library(kableExtra)
   out <- knitr::kable(variables_df, format = "latex", escape = FALSE, booktabs = TRUE, table.envir = "table*",
                       caption = "Comprehensive description of all response variables and covariates used in the thermodynamic and agronomic models, including their explicit preprocessing pipelines.\\label{tbl-variables-updated}") %>%
-    kable_styling(position = "center") %>%
+    kable_styling(position = "center", latex_options = c("scale_down")) %>%
     column_spec(3, width = "4cm") %>%
     column_spec(4, width = "8cm")
   cat(out)

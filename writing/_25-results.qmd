@@ -301,9 +301,9 @@ We repeated the identical model hierarchy to predict total plant phosphorus upta
 
 ```{r}
 #| echo: false
+#| results: asis
 #| warning: false
 #| message: false
-#| results: asis
 
 comp_u <- res$uptake$comparison
 looic_val_u <- function(m_name) {
@@ -468,6 +468,7 @@ While predicting annual dry matter yield and short-term luxury P-uptake provides
 #| label: tbl-pbalance-comparison
 #| tbl-cap: "Predictive performance (RMSE and R²) of 30-year cumulative P-Balance across the STYCS plots. The deterministic GRUD supply classes fail to close the long-term mass balance, whereas the Bayesian predictive models map the cumulative depletion with high accuracy."
 #| echo: false
+#| results: asis
 #| message: false
 #| warning: false
 
