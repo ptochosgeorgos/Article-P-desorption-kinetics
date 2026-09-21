@@ -459,3 +459,43 @@ ggplot(d_plot, aes(x = Estimate, y = Parameter, color = Model)) +
   labs(x = tex_lab("Effect Size on Base Availability (95% CI)"), y = "Covariate Modifier") +
   theme(legend.position = "bottom")
 ```
+
+## Cumulative P-Balance (30-Year Prediction)
+
+While predicting annual dry matter yield and short-term luxury P-uptake provides insight into agronomic mechanics, the ultimate test of any soil test phosphorus (STP) model is its ability to ensure long-term soil fertility without leading to structural enrichment or depletion. To evaluate this, we tested the ability of the models to predict the 30-year cumulative P-balance (fertilizer applied minus plant P-uptake removed) across the STYCS trial plots (@tbl-pbalance-comparison). 
+
+```{r}
+#| label: tbl-pbalance-comparison
+#| tbl-cap: "Predictive performance (RMSE and R²) of 30-year cumulative P-Balance across the STYCS plots. The deterministic GRUD supply classes fail to close the long-term mass balance, whereas the Bayesian predictive models map the cumulative depletion with high accuracy."
+#| echo: false
+#| message: false
+#| warning: false
+
+res_pbal <- readRDS("data/pbalance_results.rds")
+
+df_pbal <- data.frame(
+  `Model` = c("GRUD $P_{CO_2}$ (Deterministic)", "GRUD $P_{AAE10}$ (Deterministic)", "Heuristic $P_{AAE10}$ (Bayesian)", "Heuristic $P_{CO_2}$ (Bayesian)", "Mechanistic $P_{desorb}$ (Bayesian)"),
+  `RMSE (kg P/ha)` = round(c(res_pbal$CO2$RMSE, res_pbal$AAE10$RMSE, res_pbal$Heur_AAE$RMSE, res_pbal$Heur$RMSE, res_pbal$Mech$RMSE), 1),
+  `R2` = round(c(res_pbal$CO2$R2, res_pbal$AAE10$R2, res_pbal$Heur_AAE$R2, res_pbal$Heur$R2, res_pbal$Mech$R2), 3),
+  check.names = FALSE
+)
+
+if (knitr::is_latex_output()) {
+  library(kableExtra)
+  out <- kable(df_pbal, format = "latex", escape = FALSE, booktabs = TRUE, table.envir = "table*",
+        caption = "Predictive performance (RMSE and R²) of 30-year cumulative P-Balance across the STYCS plots.\\label{tbl-pbalance-comparison}",
+        col.names = c("Model Approach", "RMSE (kg P/ha)", "$R^2$")) %>%
+    kable_styling(position = "center") %>%
+    row_spec(0, bold = TRUE)
+  cat(out)
+} else {
+  cat("::: {#tbl-pbalance-comparison}\n\n")
+  print(kable(df_pbal, format = "markdown", col.names = c("Model Approach", "RMSE (kg P/ha)", "$R^2$")))
+  cat("\n\nTable: Predictive performance (RMSE and R²) of 30-year cumulative P-Balance across the STYCS plots.\n")
+  cat(":::\n")
+}
+```
+
+The deterministic heuristic approach---relying on discrete supply classes (A-E) to apply fixed normative multipliers---exhibited a severe inability to map the long-term equilibrium of the soil. Despite being supplied with perfectly consistent crop-specific normative targets, assuming a static yield and rigidly proportional P-acquisition year over year compounded into massive prediction errors over three decades (RMSE > 110 kg P/ha). The negative $R^2$ values indicate that relying on discrete multiplier classes is statistically inferior to simply applying the trial's mean cumulative balance. 
+
+In contrast, the continuous, non-linear Bayesian models achieved excellent mass closure ($R^2 \approx 0.90$, RMSE $\approx 1.2$ kg P/ha). Because the P-balance represents a fundamental mass subtraction ($P_{fertilized} - P_{uptake}$), the models that successfully incorporated dynamic, inter-annual pedoclimatic variations and continuous thermodynamic limits were able to predict precisely how much phosphorus the crops would mine or leave behind. The Heuristic $P_{CO_2}$ and Mechanistic models performed nearly identically on this metric, reflecting their closely matched performance in predicting raw P-uptake.
