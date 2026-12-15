@@ -1,0 +1,11 @@
+site,SiteName,treatment_ID,Alox,Feox,Ald,Fed,Fe_cryst,Fe_ratio,Source
+CAD,Cadenazzo,P0,1.20,4.23,1.10,8.41,4.18,0.5030,"oxides.csv / Demaria et al. (2013) Table 1"
+CAD,Cadenazzo,P100,1.30,3.71,1.09,8.35,4.64,0.4443,"oxides.csv"
+ALT,Ruemlang,P0,0.97,2.07,1.22,12.33,10.26,0.1679,"oxides.csv"
+ALT,Ruemlang,P100,0.96,2.07,1.21,11.22,9.15,0.1845,"oxides.csv / Demaria et al. (2013) Table 1"
+ELL,Ellighausen,P0,1.78,3.29,1.81,9.67,6.38,0.3402,"oxides.csv / Demaria et al. (2013) Table 1"
+ELL,Ellighausen,P100,1.85,3.40,1.74,9.10,5.70,0.3736,"oxides.csv / Demaria et al. (2013) Table 1"
+OEN,Oensingen,P0,1.34,5.39,1.37,15.00,9.61,0.3593,"oxides.csv / Demaria et al. (2013) Table 1"
+OEN,Oensingen,P100,1.31,5.10,1.29,14.82,9.72,0.3441,"oxides.csv / Demaria et al. (2013) Table 1"
+REC,Reckenholz,P0,2.43,3.00,1.42,12.10,9.10,0.2479,"Demaria et al. (2013) Table 1 (FAL 0P)"
+REC,Reckenholz,P100,2.47,2.96,1.38,11.90,8.94,0.2487,"Demaria et al. (2013) Table 1 (FAL P)"

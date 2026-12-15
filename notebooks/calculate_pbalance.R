@@ -1,157 +1,218 @@
-# Calculate 30-year cumulative P-Balance metrics
-library(tidyverse)
-library(brms)
+# ==============================================================================
+# Honest 30-Year Cumulative P-Removal & P-Balance Evaluation
+# ==============================================================================
+# Evaluates apples-to-apples across ALL 120 plots (5 Option-A TSP sites):
+#   1. Cumulative observed vs predicted P removal (uptake, kg P/ha) on complete
+#      main-crop plot-years:
+#        - Deterministic GRUD Static Norm (P_up_norm)
+#        - Bayesian GRUD Base CO2 / AAE10
+#        - Bayesian Null CO2, Heuristic CO2, Heuristic AAE10, Mechanistic CO2
+#      Reported BOTH conditional (known site/year) AND marginal (re_formula = NA),
+#      plus true out-of-site LOSO-CV cumulative P removal if data/loso_results.rds exists!
+#   2. Resulting cumulative P-balance error (holding actual fert_P_tot constant)
+#   3. 30-year soil P legacy sensitivity on the 59 measured kinetic plots:
+#      How well P_CO2, P_AAE10, Pv_labile, and P_desorb (PS) explain Cum_P_bal.
+# ==============================================================================
 
-# 1. Load Data
-d_brms <- readRDS("../data/D_Yield_clean.rds")
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(brms)
+})
 
-# Recreate GRUD Supply Class logic natively
-grud_co2_matrix <- matrix(c(
-  1.5, 1.5, 1.5, 1.4, 1.2, 1.4, 1.4, 1.3, 1.2, 1.1, 1.2, 1.2, 1.1, 1.0, 1.0,
-  1.0, 1.0, 1.0, 1.0, 0.8, 1.0, 1.0, 1.0, 0.8, 0.6, 1.0, 1.0, 0.8, 0.6, 0.0,
-  1.0, 0.8, 0.6, 0.0, 0.0, 0.8, 0.8, 0.4, 0.0, 0.0, 0.8, 0.6, 0.0, 0.0, 0.0,
-  0.6, 0.4, 0.0, 0.0, 0.0, 0.6, 0.4, 0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0,
-  0.4, 0.0, 0.0, 0.0, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-  0.0, 0.0, 0.0, 0.0, 0.0
-), ncol = 5, byrow = TRUE)
+root_dir <- if (file.exists("data/D_agro_clean.rds")) "." else ".."
+data_dir <- file.path(root_dir, "data")
+mod_dir  <- file.path(root_dir, "models_clean")
 
-get_grud_co2 <- function(p_val, clay) {
-  if (is.na(p_val) || is.na(clay)) return(NA)
-  clay_idx <- min(5, max(1, floor(clay / 10) + 1))
-  thresholds <- c(0.15, 0.46, 0.77, 1.08, 1.39, 1.70, 2.01, 2.32, 2.63, 2.94, 3.25, 3.56, 3.88, 4.19, 4.50)
-  row_idx <- which(p_val <= thresholds)[1]
-  if (is.na(row_idx)) row_idx <- 16
-  return(grud_co2_matrix[row_idx, clay_idx])
-}
-get_grud_co2_vec <- Vectorize(get_grud_co2)
+d_agro <- readRDS(file.path(data_dir, "D_agro_clean.rds"))
+d_kin  <- readRDS(file.path(data_dir, "D_kin59_clean.rds"))
 
-grud_aae_matrix <- matrix(c(
-  1.5, 1.5, 1.5, 1.4, 1.4,
-  1.5, 1.5, 1.4, 1.4, 1.2,
-  1.5, 1.4, 1.4, 1.2, 1.2,
-  1.4, 1.4, 1.2, 1.2, 1.2,
-  1.4, 1.2, 1.2, 1.2, 1.0,
-  1.2, 1.2, 1.2, 1.0, 1.0,
-  1.2, 1.2, 1.0, 1.0, 1.0,
-  1.2, 1.2, 1.0, 1.0, 1.0,
-  1.2, 1.0, 1.0, 1.0, 1.0,
-  1.0, 1.0, 1.0, 1.0, 1.0,
-  1.0, 1.0, 1.0, 1.0, 1.0,
-  1.0, 1.0, 1.0, 1.0, 0.8,
-  1.0, 1.0, 1.0, 0.8, 0.8,
-  1.0, 1.0, 0.8, 0.8, 0.8,
-  1.0, 0.8, 0.8, 0.8, 0.6,
-  0.8, 0.8, 0.8, 0.6, 0.6,
-  0.8, 0.8, 0.6, 0.6, 0.6,
-  0.8, 0.6, 0.6, 0.6, 0.4,
-  0.6, 0.6, 0.6, 0.4, 0.4,
-  0.6, 0.6, 0.4, 0.4, 0.4,
-  0.6, 0.4, 0.4, 0.4, 0.0,
-  0.4, 0.4, 0.4, 0.0, 0.0,
-  0.4, 0.4, 0.0, 0.0, 0.0,
-  0.4, 0.0, 0.0, 0.0, 0.0,
-  0.0, 0.0, 0.0, 0.0, 0.0,
-  0.0, 0.0, 0.0, 0.0, 0.0,
-  0.0, 0.0, 0.0, 0.0, 0.0
-), ncol = 5, byrow = TRUE)
+# Restrict strictly to rows with valid strict whole-plant uptake AND valid fertilizer applied
+d_eval <- d_agro %>%
+  filter(!is.na(annual_P_uptake), !is.na(fert_P_tot), !is.na(P_up_norm)) %>%
+  droplevels()
 
-get_grud_aae <- function(p_val, clay) {
-  if (is.na(p_val) || is.na(clay)) return(NA)
-  clay_idx <- min(5, max(1, floor(clay / 10) + 1))
-  thresholds <- seq(4.9, 124.9, by=5)
-  row_idx <- which(p_val <= thresholds)[1]
-  if (is.na(row_idx)) row_idx <- 26
-  return(grud_aae_matrix[row_idx, clay_idx])
-}
-get_grud_aae_vec <- Vectorize(get_grud_aae)
+cat(sprintf("Evaluating cumulative P-removal & P-balance across %d plot-years (%d unique plots, %d sites)\n",
+            nrow(d_eval), n_distinct(paste(d_eval$site, d_eval$plot_nr)), nlevels(d_eval$site)))
 
-crop_refs <- data.frame(
-  crop = c("Wheat", "KA", "KM", "RA", "SJ", "WG", "ZR", "FR"),
-  Y_ref = c(60, 450, 100, 30, 30, 60, 900, 175),
-  P_up_ref = c(27, 30, 38, 24, 30, 28, 41, 52)
-) |> mutate(P_conc_ref = (P_up_ref * 10) / Y_ref)
-
-d_brms <- d_brms |>
-    mutate(crop = case_when(
-      crop %in% c("WW", "SW", "WS") ~ "Wheat",
-      TRUE ~ as.character(crop)
-    )) |>
-    left_join(crop_refs, by = "crop") |>
-    mutate(
-      C_P = annual_P_uptake / annual_yield_mp_DM,
-      z_k_pred = scale(ln_K_pred_agro)[, 1],
-      Class_CO2 = get_grud_co2_vec(soil_0_20_P_CO2, rollMean_soil_0_20_clay),
-      Class_AAE = get_grud_aae_vec(soil_0_20_P_AAE10, rollMean_soil_0_20_clay),
-      crop = as.factor(crop),
-      site = as.factor(site),
-      year = as.factor(year)
-    )
-
-# 2. Convert normative P2O5 requirement to P (kg/ha)
-d_brms$P_up_norm <- d_brms$P_up_ref # Use the hardcoded GRUD reference uptake (0 NAs) instead of fert_P2O5_NORM
-
-# True annual P balance
-d_brms$annual_P_bal_true <- d_brms$fert_P_tot - d_brms$annual_P_uptake
-
-# GRUD Base Models (Deterministic, based on norms and numeric multipliers from get_grud_vec)
-d_brms$annual_P_bal_pred_CO2 <- d_brms$P_up_norm * (d_brms$Class_CO2 - 1)
-d_brms$annual_P_bal_pred_AAE10 <- d_brms$P_up_norm * (d_brms$Class_AAE - 1)
-
-
-# 3. Predict from Bayesian models
-mod_heur_U <- readRDS("../models/heur_uptake.rds")
-mod_heur_U_aae <- readRDS("../models/heur_uptake_aae.rds")
-mod_mech_U <- readRDS("../models/mech_uptake.rds")
-
-# SAFEGUARD 1: Force-drop any crops that were not in the training data
-allowed_crops <- unique(as.character(mod_heur_U$data$crop))
-d_brms <- d_brms[as.character(d_brms$crop) %in% allowed_crops, ]
-
-# SAFEGUARD 2: Completely strip unused factor levels from ALL factors in the dataset
-d_brms <- droplevels(d_brms)
-
-# SAFEGUARD 3: allow_new_levels = TRUE to handle any remaining site/year mismatch in random effects
-pred_heur <- predict(mod_heur_U, newdata = d_brms, allow_new_levels = TRUE)
-pred_heur_aae <- predict(mod_heur_U_aae, newdata = d_brms, allow_new_levels = TRUE)
-pred_mech <- predict(mod_mech_U, newdata = d_brms, allow_new_levels = TRUE)
-
-d_brms$annual_P_bal_pred_heur <- d_brms$fert_P_tot - pred_heur[, 'Estimate']
-d_brms$annual_P_bal_pred_heur_aae <- d_brms$fert_P_tot - pred_heur_aae[, 'Estimate']
-d_brms$annual_P_bal_pred_mech <- d_brms$fert_P_tot - pred_mech[, 'Estimate']
-
-rm(mod_heur_U, mod_heur_U_aae, mod_mech_U); gc()
-
-# 4. Aggregate cumulatively to 30-year balances per plot
-pbal_agg <- d_brms %>%
-  group_by(site, plot_nr) %>%
-  summarise(
-    Cum_P_bal_true = sum(annual_P_bal_true, na.rm = TRUE),
-    Cum_P_bal_CO2 = sum(annual_P_bal_pred_CO2, na.rm = TRUE),
-    Cum_P_bal_AAE10 = sum(annual_P_bal_pred_AAE10, na.rm = TRUE),
-    Cum_P_bal_Heur = sum(annual_P_bal_pred_heur, na.rm = TRUE),
-    Cum_P_bal_Heur_AAE = sum(annual_P_bal_pred_heur_aae, na.rm = TRUE),
-    Cum_P_bal_Mech = sum(annual_P_bal_pred_mech, na.rm = TRUE),
-    .groups = 'drop'
+# Helper to compute RMSE, MAE, Bias, R2 cleanly
+calc_metrics <- function(obs, pred) {
+  ok <- !is.na(obs) & !is.na(pred)
+  o <- obs[ok]; p <- pred[ok]
+  data.frame(
+    n    = length(o),
+    RMSE = sqrt(mean((o - p)^2)),
+    MAE  = mean(abs(o - p)),
+    Bias = mean(p - o),
+    R2   = 1 - sum((o - p)^2) / sum((o - mean(o))^2)
   )
-
-# 5. Compute R2 and RMSE for each approach
-calc_metrics <- function(true, pred) {
-  valid <- !is.na(true) & !is.na(pred)
-  t_val <- true[valid]
-  p_val <- pred[valid]
-  rmse <- sqrt(mean((t_val - p_val)^2))
-  r2 <- 1 - sum((t_val - p_val)^2) / sum((t_val - mean(t_val))^2)
-  return(list(RMSE = rmse, R2 = r2))
 }
 
-res_pbal <- list(
-  CO2 = calc_metrics(pbal_agg$Cum_P_bal_true, pbal_agg$Cum_P_bal_CO2),
-  AAE10 = calc_metrics(pbal_agg$Cum_P_bal_true, pbal_agg$Cum_P_bal_AAE10),
-  Heur = calc_metrics(pbal_agg$Cum_P_bal_true, pbal_agg$Cum_P_bal_Heur),
-  Heur_AAE = calc_metrics(pbal_agg$Cum_P_bal_true, pbal_agg$Cum_P_bal_Heur_AAE),
-  Mech = calc_metrics(pbal_agg$Cum_P_bal_true, pbal_agg$Cum_P_bal_Mech),
-  data = pbal_agg
+# Load all 6 converged Bayesian Uptake models and generate conditional + marginal predictions
+model_files <- c(
+  base_co2 = "clean_base_uptake_co2.rds",
+  base_aae = "clean_base_uptake_aae.rds",
+  null_co2 = "clean_null_uptake_co2.rds",
+  heur_co2 = "clean_heur_uptake_co2.rds",
+  heur_aae = "clean_heur_uptake_aae.rds",
+  mech_co2 = "clean_mech_uptake_co2.rds"
 )
 
-saveRDS(res_pbal, '../data/pbalance_results.rds')
-print('P-Balance evaluation completed and saved to pbalance_results.rds')
+preds_cond <- list(grud_norm = d_eval$P_up_norm)
+preds_marg <- list(grud_norm = d_eval$P_up_norm)
+
+for (nm in names(model_files)) {
+  fp <- file.path(mod_dir, model_files[[nm]])
+  if (!file.exists(fp)) {
+    warning("Missing model file: ", fp)
+    next
+  }
+  mod <- readRDS(fp)
+  preds_cond[[nm]] <- fitted(mod, newdata = d_eval, re_formula = NULL)[, "Estimate"]
+  preds_marg[[nm]] <- fitted(mod, newdata = d_eval, re_formula = NA)[, "Estimate"]
+  rm(mod); gc()
+}
+
+# Attach predictions to d_eval
+for (nm in names(preds_cond)) {
+  d_eval[[paste0("U_cond_", nm)]] <- preds_cond[[nm]]
+  d_eval[[paste0("U_marg_", nm)]] <- preds_marg[[nm]]
+}
+
+# Aggregate cumulatively per plot across all valid years (typically ~20-30 years per plot)
+pbal_plot <- d_eval %>%
+  group_by(site, plot_nr, treatment_ID) %>%
+  summarise(
+    n_years      = n(),
+    Cum_fert_P   = sum(fert_P_tot),
+    Cum_U_obs    = sum(annual_P_uptake),
+    Cum_Pbal_obs = sum(fert_P_tot - annual_P_uptake),
+    across(starts_with("U_cond_"), sum, .names = "Cum_{.col}"),
+    across(starts_with("U_marg_"), sum, .names = "Cum_{.col}"),
+    .groups = "drop"
+  )
+
+# Compute summary tables (1: Cumulative P-Removal/Uptake; 2: Resulting Cumulative P-Balance Closure)
+eval_rows <- list()
+for (nm in names(preds_cond)) {
+  u_c <- pbal_plot[[paste0("Cum_U_cond_", nm)]]
+  u_m <- pbal_plot[[paste0("Cum_U_marg_", nm)]]
+
+  # P-removal metrics (honest: does NOT get inflated by known fert_P_tot!)
+  m_uc <- calc_metrics(pbal_plot$Cum_U_obs, u_c) %>% mutate(Model = nm, Target = "Cum_P_Uptake", Scope = "Conditional (site/year)")
+  m_um <- calc_metrics(pbal_plot$Cum_U_obs, u_m) %>% mutate(Model = nm, Target = "Cum_P_Uptake", Scope = "Marginal (re_formula=NA)")
+
+  # Resulting cumulative P-balance closure (actual fert_P_tot - predicted cumulative uptake)
+  m_bc <- calc_metrics(pbal_plot$Cum_Pbal_obs, pbal_plot$Cum_fert_P - u_c) %>% mutate(Model = nm, Target = "Cum_P_Balance", Scope = "Conditional (site/year)")
+  m_bm <- calc_metrics(pbal_plot$Cum_Pbal_obs, pbal_plot$Cum_fert_P - u_m) %>% mutate(Model = nm, Target = "Cum_P_Balance", Scope = "Marginal (re_formula=NA)")
+
+  eval_rows[[length(eval_rows) + 1]] <- bind_rows(m_uc, m_um, m_bc, m_bm)
+}
+summary_table <- bind_rows(eval_rows) %>%
+  select(Target, Scope, Model, n, RMSE, MAE, Bias, R2)
+
+# If LOSO-CV predictions exist, compute TRUE out-of-site cumulative P-removal & P-balance accuracy!
+loso_pbal_summary <- NULL
+loso_fp <- file.path(data_dir, "loso_results.rds")
+if (file.exists(loso_fp)) {
+  loso_res <- readRDS(loso_fp)
+  loso_u <- loso_res$uptake$predictions %>%
+    left_join(d_eval %>% select(site, plot_nr, year, fert_P_tot, P_up_norm) %>%
+              mutate(site = as.character(site)),
+              by = c("site", "plot_nr", "year")) %>%
+    filter(!is.na(fert_P_tot))
+
+  loso_agg <- loso_u %>%
+    group_by(model, site, plot_nr) %>%
+    summarise(
+      n_years      = n(),
+      Cum_fert_P   = sum(fert_P_tot),
+      Cum_U_obs    = sum(obs),
+      Cum_U_pred   = sum(pred),
+      Cum_U_grud   = sum(P_up_norm),
+      Cum_Pbal_obs = sum(fert_P_tot - obs),
+      Cum_Pbal_pred = sum(fert_P_tot - pred),
+      .groups = "drop"
+    )
+
+  loso_pbal_summary <- bind_rows(
+    loso_agg %>%
+      group_by(model) %>%
+      summarise(
+        Target = "Cum_P_Uptake",
+        Scope  = "LOSO-CV (Unseen Site)",
+        n      = n(),
+        RMSE   = sqrt(mean((Cum_U_obs - Cum_U_pred)^2)),
+        MAE    = mean(abs(Cum_U_obs - Cum_U_pred)),
+        Bias   = mean(Cum_U_pred - Cum_U_obs),
+        R2     = 1 - sum((Cum_U_obs - Cum_U_pred)^2) / sum((Cum_U_obs - mean(Cum_U_obs))^2),
+        .groups = "drop"
+      ) %>% rename(Model = model),
+    loso_agg %>%
+      group_by(model) %>%
+      summarise(
+        Target = "Cum_P_Balance",
+        Scope  = "LOSO-CV (Unseen Site)",
+        n      = n(),
+        RMSE   = sqrt(mean((Cum_Pbal_obs - Cum_Pbal_pred)^2)),
+        MAE    = mean(abs(Cum_Pbal_obs - Cum_Pbal_pred)),
+        Bias   = mean(Cum_Pbal_pred - Cum_Pbal_obs),
+        R2     = 1 - sum((Cum_Pbal_obs - Cum_Pbal_pred)^2) / sum((Cum_Pbal_obs - mean(Cum_Pbal_obs))^2),
+        .groups = "drop"
+      ) %>% rename(Model = model),
+    # Add GRUD static norm on the exact same LOSO plots
+    loso_agg %>% filter(model == first(model)) %>%
+      summarise(
+        Model  = "grud_norm",
+        Target = "Cum_P_Uptake",
+        Scope  = "LOSO-CV (Unseen Site)",
+        n      = n(),
+        RMSE   = sqrt(mean((Cum_U_obs - Cum_U_grud)^2)),
+        MAE    = mean(abs(Cum_U_obs - Cum_U_grud)),
+        Bias   = mean(Cum_U_grud - Cum_U_obs),
+        R2     = 1 - sum((Cum_U_obs - Cum_U_grud)^2) / sum((Cum_U_obs - mean(Cum_U_obs))^2)
+      )
+  )
+}
+
+# 3. Direct 59-plot soil indicator sensitivity to 30-year Cumulative P Balance
+legacy_models <- list(
+  P_CO2     = lm(Cum_P_bal ~ log(P_CO2_latest), data = d_kin),
+  P_AAE10   = lm(Cum_P_bal ~ log(P_AAE_latest), data = d_kin),
+  Pv_labile = lm(Cum_P_bal ~ log(Pv_labile_mgL), data = d_kin),
+  P_desorb  = lm(Cum_P_bal ~ log(PS), data = d_kin),
+  v0_kPS    = lm(Cum_P_bal ~ log(v0_kPS), data = d_kin),
+  P_CO2_site    = lm(Cum_P_bal ~ log(P_CO2_latest) + site, data = d_kin),
+  P_AAE10_site  = lm(Cum_P_bal ~ log(P_AAE_latest) + site, data = d_kin),
+  P_desorb_site = lm(Cum_P_bal ~ log(PS) + site, data = d_kin)
+)
+legacy_summary <- bind_rows(lapply(names(legacy_models), function(nm) {
+  m <- legacy_models[[nm]]
+  s <- summary(m)
+  data.frame(
+    Indicator = nm,
+    R2 = round(s$r.squared, 3),
+    Adj_R2 = round(s$adj.r.squared, 3),
+    RMSE_kgP_ha = round(sqrt(mean(resid(m)^2)), 1),
+    AIC = round(AIC(m), 1),
+    stringsAsFactors = FALSE
+  )
+}))
+
+res_pbal <- list(
+  summary        = summary_table,
+  loso_summary   = loso_pbal_summary,
+  legacy_59plots = legacy_summary,
+  plot_data      = pbal_plot
+)
+
+saveRDS(res_pbal, file.path(data_dir, "pbalance_results.rds"))
+cat("\n=== CUMULATIVE P-REMOVAL & P-BALANCE SUMMARY ===\n")
+print(as.data.frame(summary_table))
+if (!is.null(loso_pbal_summary)) {
+  cat("\n=== LOSO-CV (UNSEEN SITE) CUMULATIVE P-REMOVAL & P-BALANCE ===\n")
+  print(as.data.frame(loso_pbal_summary))
+}
+cat("\n=== 59-PLOT SOIL INDICATOR SENSITIVITY TO 30-YR CUMULATIVE P-BALANCE ===\n")
+print(legacy_summary)
+cat("\nSUCCESS: data/pbalance_results.rds written.\n")
