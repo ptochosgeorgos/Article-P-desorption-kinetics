@@ -39,8 +39,28 @@ root_dir     <- if (file.exists("data/D_agro_clean.rds")) "." else ".."
 data_dir     <- file.path(root_dir, "data")
 mod_dir      <- file.path(root_dir, "models_clean")
 stan_bin_dir <- file.path(mod_dir, "stan_bins")
+status_dir   <- file.path(mod_dir, ".status")
 if (!dir.exists(mod_dir))      dir.create(mod_dir, recursive = TRUE)
 if (!dir.exists(stan_bin_dir)) dir.create(stan_bin_dir, recursive = TRUE)
+if (!dir.exists(status_dir))   dir.create(status_dir, recursive = TRUE)
+
+# Clean ASCII progress bar helper (safe across parallel forked workers via filesystem markers)
+render_pbar <- function(done, total, t_start, label, width = 24L) {
+  pct <- min(1, max(0, done / max(1, total)))
+  filled <- as.integer(round(pct * width))
+  bar <- paste0("[", paste(rep("#", filled), collapse = ""),
+                paste(rep("-", width - filled), collapse = ""), "]")
+  elap <- as.numeric(difftime(Sys.time(), t_start, units = "mins"))
+  eta_str <- if (done > 0 && done < total) {
+    sprintf("ETA ~%.1f min", elap * (total - done) / done)
+  } else if (done >= total) {
+    "COMPLETE"
+  } else {
+    "ETA --"
+  }
+  sprintf("  >>> %s %s %2d/%2d (%3.0f%%) | Elapsed: %.1f min | %s",
+          label, bar, done, total, 100 * pct, elap, eta_str)
+}
 
 # SLURM-aware core detection (never oversubscribe host cores inside a cgroup!)
 detect_slurm_cores <- function() {
@@ -393,8 +413,8 @@ fit_and_harvest <- function(name, formula, data, prior, resp_col, stp_col = NULL
     warmup     = warmup_n,
     init       = init_vals,
     seed       = 2026,
-    silent     = 1,
-    refresh    = 500,
+    silent     = 0,
+    refresh    = 200,
     control    = list(adapt_delta = 0.90, max_treedepth = 10),
     file       = file.path(mod_dir, name),
     file_refit = "on_change"
@@ -442,9 +462,12 @@ fit_and_harvest <- function(name, formula, data, prior, resp_col, stp_col = NULL
   )
 
   elapsed_min <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
-  cat(sprintf("[%s] DONE  %s (%.1f min | max_Rhat=%.4f | min_ESS=%d | div=%d | k>0.7=%d)\n",
+  writeLines("done", file.path(status_dir, paste0("core_", name, ".done")))
+  n_done_core <- length(list.files(status_dir, pattern = "^core_.*\\.done$"))
+  cat(sprintf("[%s] DONE  %s (%.1f min | max_Rhat=%.4f | min_ESS=%d | div=%d | k>0.7=%d)\n%s\n",
               format(Sys.time(), "%H:%M:%S"), name, elapsed_min,
-              diag_df$max_Rhat, diag_df$min_Bulk_ESS, diag_df$n_divergent, diag_df$n_pareto_gt07))
+              diag_df$max_Rhat, diag_df$min_Bulk_ESS, diag_df$n_divergent, diag_df$n_pareto_gt07,
+              render_pbar(n_done_core, 14L, t_phase_core, "CORE MODELS")))
   flush.console()
 
   rm(mod); gc()
@@ -483,6 +506,9 @@ run_parallel_tasks <- function(tasks, fn) {
 #    4 workers x 4 chains = 16 cores saturated dynamically across Yield & Uptake
 # ------------------------------------------------------------------------------
 cat(sprintf("\n==================== PHASE 1 & 2: 14 CORE MODELS (%d parallel workers) ====================\n", n_workers))
+unlink(list.files(status_dir, pattern = "^core_.*\\.done$", full.names = TRUE))
+t_phase_core <- Sys.time()
+cat(render_pbar(0L, 14L, t_phase_core, "CORE MODELS"), "\n")
 flush.console()
 
 core_jobs <- list(
@@ -637,6 +663,11 @@ if (RUN_LOSO) {
 
   folds_Y <- build_loso_folds(d_Y)
   folds_U <- build_loso_folds(d_U)
+  total_loso_fits <- length(core_jobs) / 2L * (length(folds_Y) + length(folds_U))
+  unlink(list.files(status_dir, pattern = "^loso_.*\\.done$", full.names = TRUE))
+  t_phase_loso <- Sys.time()
+  cat(render_pbar(0L, as.integer(total_loso_fits), t_phase_loso, "LOSO FOLDS "), "\n")
+  flush.console()
 
   # Parallelize ACROSS the 14 model architectures (4 workers x 4 chains = 16 cores).
   # Each worker owns 1 unique architecture and loops over its 5 sites sequentially,
@@ -661,6 +692,7 @@ if (RUN_LOSO) {
 
     preds_list <- list()
     for (s in names(folds)) {
+      t_fold <- Sys.time()
       tr <- folds[[s]]$train
       te <- folds[[s]]$test
       fname <- file.path(loso_dir, paste0("loso_", resp_tag, "_", job$key, "_", s))
@@ -684,8 +716,8 @@ if (RUN_LOSO) {
             warmup     = loso_warm_n,
             init       = init_loso,
             seed       = 2026,
-            silent     = 1,
-            refresh    = 500,
+            silent     = 0,
+            refresh    = 250,
             control    = list(adapt_delta = 0.90, max_treedepth = 10),
             file       = fname,
             file_refit = "on_change"
@@ -706,8 +738,8 @@ if (RUN_LOSO) {
               warmup     = loso_warm_n,
               init       = init_loso,
               seed       = 2026,
-              silent     = 1,
-              refresh    = 500,
+              silent     = 0,
+              refresh    = 250,
               control    = list(adapt_delta = 0.90, max_treedepth = 10),
               file       = fname,
               file_refit = "on_change"
@@ -740,6 +772,14 @@ if (RUN_LOSO) {
         stringsAsFactors = FALSE
       )
       rm(mod); gc()
+
+      fold_min <- as.numeric(difftime(Sys.time(), t_fold, units = "mins"))
+      writeLines("done", file.path(status_dir, paste0("loso_", resp_tag, "_", job$key, "_", s, ".done")))
+      n_done_loso <- length(list.files(status_dir, pattern = "^loso_.*\\.done$"))
+      cat(sprintf("[%s] FOLD  %-18s [%s] (%.1f min)\n%s\n",
+                  format(Sys.time(), "%H:%M:%S"), paste0(resp_tag, "_", job$key), s, fold_min,
+                  render_pbar(n_done_loso, as.integer(total_loso_fits), t_phase_loso, "LOSO FOLDS ")))
+      flush.console()
     }
     rm(base_mod); gc()
 
