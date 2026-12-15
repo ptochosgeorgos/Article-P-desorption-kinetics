@@ -463,23 +463,43 @@ cat("\nDuplicate (site, plot_nr, year) rows in D_agro:", n_dups, "\n")
 stopifnot(n_dups == 0)
 
 # Standardize ALL continuous covariates identically (mean = 0, SD = 1) on D_agro!
+# Also compute Demaria et al. (2013, Table 5) AAE10-free isotopic differential buffer capacity:
+#   Cp = 0.327 * P_CO2 (Demaria et al. 2005, Table 2; R2 = 0.981 across all 5 STYCS sites)
+#   a = -6.16 + 1.16 * pH + 0.083 * Fed;  b_exp = 0.542 - 0.319 * ln(Fed)
+#   R/r1min = a * Cp^(b_exp);  b_iek_diff = d(E_1min)/d(Cp) = 10 * (1 + b_exp) * (R/r1min)
 D_agro <- D_agro %>%
   mutate(
-    z_pH         = as.numeric(scale(pH_clean)),
-    z_ln_clay    = as.numeric(scale(log(clay_clean))),
-    z_ln_Corg    = as.numeric(scale(log(Corg_clean))),
-    z_ln_Ca      = as.numeric(scale(log(Ca_clean))),
-    z_fert_N     = as.numeric(scale(fert_N_tot)),
-    z_juv_temp   = as.numeric(scale(juvdev_temp)),
-    z_juv_prec   = as.numeric(scale(juvdev_prec)),
-    z_an_temp    = as.numeric(scale(anavg_temp)),
-    z_an_prec    = as.numeric(scale(ansum_prec)),
-    z_ln_inv_b   = as.numeric(scale(log(inv_b_ptf))),
-    z_ln_inv_b_s = as.numeric(scale(log(inv_b_site))),
-    z_ln_k_site  = as.numeric(scale(ln_k_site)),
-    z_Fe_cryst   = as.numeric(scale(Fe_cryst)),
-    z_Fed        = as.numeric(scale(Fed)),
-    z_Alox       = as.numeric(scale(Alox)),
+    Cp_est_dem13 = 0.327 * soil_0_20_P_CO2,
+    a_dem13      = -6.16 + 1.16 * pH_clean + 0.083 * Fed,
+    bexp_dem13   =  0.542 - 0.319 * log(Fed),
+    R_r1_dem13   = a_dem13 * (Cp_est_dem13^bexp_dem13),
+    b_iek_diff   = 10 * (1 + bexp_dem13) * R_r1_dem13,
+    inv_b_iek    = 1 / b_iek_diff
+  )
+
+stopifnot(all(!is.na(D_agro$b_iek_diff) & D_agro$a_dem13 > 0 & D_agro$b_iek_diff > 0))
+cat(sprintf("Demaria (2013) AAE10-free isotopic buffer b_iek_diff range: %.2f to %.2f L/kg (r with b_ptf on log inv_b = %.3f)\n",
+            min(D_agro$b_iek_diff), max(D_agro$b_iek_diff),
+            cor(log(D_agro$inv_b_ptf), log(D_agro$inv_b_iek))))
+
+D_agro <- D_agro %>%
+  mutate(
+    z_pH           = as.numeric(scale(pH_clean)),
+    z_ln_clay      = as.numeric(scale(log(clay_clean))),
+    z_ln_Corg      = as.numeric(scale(log(Corg_clean))),
+    z_ln_Ca        = as.numeric(scale(log(Ca_clean))),
+    z_fert_N       = as.numeric(scale(fert_N_tot)),
+    z_juv_temp     = as.numeric(scale(juvdev_temp)),
+    z_juv_prec     = as.numeric(scale(juvdev_prec)),
+    z_an_temp      = as.numeric(scale(anavg_temp)),
+    z_an_prec      = as.numeric(scale(ansum_prec)),
+    z_ln_inv_b     = as.numeric(scale(log(inv_b_ptf))),
+    z_ln_inv_b_s   = as.numeric(scale(log(inv_b_site))),
+    z_ln_inv_b_iek = as.numeric(scale(log(inv_b_iek))),
+    z_ln_k_site    = as.numeric(scale(ln_k_site)),
+    z_Fe_cryst     = as.numeric(scale(Fe_cryst)),
+    z_Fed          = as.numeric(scale(Fed)),
+    z_Alox         = as.numeric(scale(Alox)),
     crop   = factor(crop),
     site   = factor(site),
     year_f = factor(year),
@@ -510,7 +530,7 @@ print(D_agro %>% group_by(crop) %>% summarise(
 
 cat("\nStandardized covariate ranges (ALL should be well-behaved, roughly -3 to +3):\n")
 z_cols <- c("z_pH", "z_ln_clay", "z_ln_Corg", "z_ln_Ca", "z_fert_N",
-            "z_juv_temp", "z_juv_prec", "z_ln_inv_b", "z_ln_k_site")
+            "z_juv_temp", "z_juv_prec", "z_ln_inv_b", "z_ln_inv_b_iek", "z_ln_k_site")
 for (zc in z_cols) {
   v <- D_agro[[zc]]
   cat(sprintf("  %-13s: mean=%6.3f | sd=%5.3f | min=%6.2f | max=%6.2f\n",

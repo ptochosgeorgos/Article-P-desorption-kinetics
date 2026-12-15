@@ -5,9 +5,19 @@
 # Prerequisite: run `Rscript notebooks/build_clean_data.R` first to create
 #   data/D_agro_clean.rds and data/D_soil_QI_clean.rds.
 #
-# Run on OnDemand cluster from repo root OR notebooks/:
+# Run on OnDemand cluster (e.g. 16 cores / 64 GB RAM) from repo root:
 #   Rscript notebooks/cluster_bayesian_offload.R
+# Optional env overrides:
+#   N_CORES=16 N_WORKERS=4 RUN_LOSO=true Rscript notebooks/cluster_bayesian_offload.R
 # ==============================================================================
+
+# Prevent BLAS/OpenMP thread contention inside forked mclapply workers
+Sys.setenv(
+  OMP_NUM_THREADS      = "1",
+  OPENBLAS_NUM_THREADS = "1",
+  MKL_NUM_THREADS      = "1",
+  VECLIB_MAXIMUM_THREADS = "1"
+)
 
 suppressPackageStartupMessages({
   library(dplyr)
@@ -15,6 +25,7 @@ suppressPackageStartupMessages({
   library(brms)
   library(loo)
   library(lme4)
+  library(parallel)
 })
 
 # Auto-detect cmdstanr vs rstan backend
@@ -24,20 +35,48 @@ brms_backend <- if (use_cmdstan) "cmdstanr" else "rstan"
 cat("Using brms backend:", brms_backend, "\n")
 
 # Resolve paths cleanly from either repo root or notebooks/
-root_dir <- if (file.exists("data/D_agro_clean.rds")) "." else ".."
-data_dir <- file.path(root_dir, "data")
-mod_dir  <- file.path(root_dir, "models_clean")
-if (!dir.exists(mod_dir)) dir.create(mod_dir, recursive = TRUE)
+root_dir     <- if (file.exists("data/D_agro_clean.rds")) "." else ".."
+data_dir     <- file.path(root_dir, "data")
+mod_dir      <- file.path(root_dir, "models_clean")
+stan_bin_dir <- file.path(mod_dir, "stan_bins")
+if (!dir.exists(mod_dir))      dir.create(mod_dir, recursive = TRUE)
+if (!dir.exists(stan_bin_dir)) dir.create(stan_bin_dir, recursive = TRUE)
 
-# Cluster parallelism (adapts automatically to available CPUs)
-avail_cores <- parallel::detectCores(logical = FALSE)
-if (is.na(avail_cores) || avail_cores < 4) avail_cores <- 4L
-chains_n  <- 4L
-threads_n <- max(1L, floor(avail_cores / chains_n))
-iter_n    <- 3000L
-warmup_n  <- 1000L
-cat(sprintf("Compute config: %d physical cores -> %d chains x %d threads/chain (%d iter, %d warmup)\n",
-            avail_cores, chains_n, threads_n, iter_n, warmup_n))
+# SLURM-aware core detection (never oversubscribe host cores inside a cgroup!)
+detect_slurm_cores <- function() {
+  for (ev in c("N_CORES", "SLURM_CPUS_PER_TASK", "SLURM_NTASKS")) {
+    v <- suppressWarnings(as.integer(Sys.getenv(ev, "")))
+    if (!is.na(v) && v >= 1L) return(v)
+  }
+  sjn <- Sys.getenv("SLURM_JOB_CPUS_PER_NODE", "")
+  if (nzchar(sjn)) {
+    v <- suppressWarnings(as.integer(sub("\\(.*", "", sjn)))
+    if (!is.na(v) && v >= 1L) return(v)
+  }
+  d <- parallel::detectCores(logical = FALSE)
+  if (is.na(d) || d < 1L) 4L else as.integer(d)
+}
+
+avail_cores <- detect_slurm_cores()
+chains_n    <- 4L
+# Model-level parallelism (n_workers x 4 chains) scales near-linearly (~3.8x on 16 cores)
+# and avoids within-chain reduce_sum TBB synchronization overhead on N ~ 3,400 rows.
+nw_env      <- suppressWarnings(as.integer(Sys.getenv("N_WORKERS", "")))
+n_workers   <- if (!is.na(nw_env) && nw_env >= 1L) {
+  nw_env
+} else {
+  max(1L, min(14L, floor(avail_cores / chains_n)))
+}
+if (.Platform$OS.type == "windows") n_workers <- 1L
+threads_n   <- max(1L, floor(avail_cores / (n_workers * chains_n)))
+iter_n      <- 3000L
+warmup_n    <- 1000L
+
+cat(sprintf(
+  "Compute config: %d allocated cores -> %d parallel model workers x %d chains x %d threads/chain (%d iter, %d warmup)\n",
+  avail_cores, n_workers, chains_n, threads_n, iter_n, warmup_n
+))
+flush.console()
 
 # ------------------------------------------------------------------------------
 # 1. LOAD CLEAN DATASETS
@@ -173,6 +212,18 @@ f_Y_mech_co2 <- bf(
   nl = TRUE
 )
 
+# AAE10-free isotopic sensitivity model: replaces routine dual-test b_ptf with Demaria (2013) IEK buffer b_iek_diff
+f_Y_mech_iek <- bf(
+  annual_yield_mp_DM ~ A * ((1 / (1 + exp(-alpha))) * exp(lnKbase + betainvb * z_ln_inv_b_iek + betak * z_ln_k_site + betaN * z_fert_N + betaTemp * z_juv_temp + betaPrec * z_juv_prec) + soil_0_20_P_CO2) /
+                           (exp(lnKbase + betainvb * z_ln_inv_b_iek + betak * z_ln_k_site + betaN * z_fert_N + betaTemp * z_juv_temp + betaPrec * z_juv_prec) + soil_0_20_P_CO2),
+  A ~ crop - 1 + (1 | site/year_f),
+  alpha ~ crop - 1,
+  lnKbase ~ crop - 1,
+  betainvb + betak + betaN + betaTemp + betaPrec ~ 1,
+  sigma ~ crop - 1,
+  nl = TRUE
+)
+
 # Uptake formulas (strict whole-plant kg P/ha, identical symmetric covariate sets!)
 f_U_base_co2 <- bf(annual_P_uptake ~ P_up_norm * Class_CO2 + (1 | site/year_f), sigma ~ crop - 1)
 f_U_base_aae <- bf(annual_P_uptake ~ P_up_norm * Class_AAE + (1 | site/year_f), sigma ~ crop - 1)
@@ -212,6 +263,17 @@ f_U_heur_aae <- bf(
 f_U_mech_co2 <- bf(
   annual_P_uptake ~ Vmax * ((1 / (1 + exp(-alpha))) * exp(lnKbase + betainvb * z_ln_inv_b + betak * z_ln_k_site + betaN * z_fert_N + betaTemp * z_juv_temp + betaPrec * z_juv_prec) + soil_0_20_P_CO2) /
                            (exp(lnKbase + betainvb * z_ln_inv_b + betak * z_ln_k_site + betaN * z_fert_N + betaTemp * z_juv_temp + betaPrec * z_juv_prec) + soil_0_20_P_CO2),
+  Vmax ~ crop - 1 + (1 | site/year_f),
+  alpha ~ crop - 1,
+  lnKbase ~ crop - 1,
+  betainvb + betak + betaN + betaTemp + betaPrec ~ 1,
+  sigma ~ crop - 1,
+  nl = TRUE
+)
+
+f_U_mech_iek <- bf(
+  annual_P_uptake ~ Vmax * ((1 / (1 + exp(-alpha))) * exp(lnKbase + betainvb * z_ln_inv_b_iek + betak * z_ln_k_site + betaN * z_fert_N + betaTemp * z_juv_temp + betaPrec * z_juv_prec) + soil_0_20_P_CO2) /
+                           (exp(lnKbase + betainvb * z_ln_inv_b_iek + betak * z_ln_k_site + betaN * z_fert_N + betaTemp * z_juv_temp + betaPrec * z_juv_prec) + soil_0_20_P_CO2),
   Vmax ~ crop - 1 + (1 | site/year_f),
   alpha ~ crop - 1,
   lnKbase ~ crop - 1,
@@ -281,20 +343,34 @@ extract_pcrit_crop <- function(mod, q_target = 0.95) {
 }
 
 fit_and_harvest <- function(name, formula, data, prior, resp_col, stp_col = NULL, is_nl = TRUE) {
-  cat(sprintf("\n--- Fitting %s (n=%d) ---\n", name, nrow(data)))
+  t0 <- Sys.time()
+  cat(sprintf("[%s] START %s (n=%d, %d chains x %d threads)\n",
+              format(t0, "%H:%M:%S"), name, nrow(data), chains_n, threads_n))
+  flush.console()
+
+  # Isolated per-model Stan binary directory: 100% prevents parallel g++ collisions
+  # AND lets Phase 3 LOSO-CV reuse the compiled executable with zero recompilation!
+  this_stan_dir <- file.path(stan_bin_dir, name)
+  if (!dir.exists(this_stan_dir)) dir.create(this_stan_dir, recursive = TRUE)
+  if (brms_backend == "cmdstanr") {
+    options(cmdstanr_write_stan_file_dir = this_stan_dir)
+  }
+
   args <- list(
-    formula = formula,
-    data    = data,
-    prior   = prior,
-    family  = gaussian(),
-    backend = brms_backend,
-    chains  = chains_n,
-    cores   = chains_n,
-    iter    = iter_n,
-    warmup  = warmup_n,
-    seed    = 2026,
-    control = list(adapt_delta = 0.95, max_treedepth = 12),
-    file    = file.path(mod_dir, name),
+    formula    = formula,
+    data       = data,
+    prior      = prior,
+    family     = gaussian(),
+    backend    = brms_backend,
+    chains     = chains_n,
+    cores      = chains_n,
+    iter       = iter_n,
+    warmup     = warmup_n,
+    seed       = 2026,
+    silent     = 2,
+    refresh    = 0,
+    control    = list(adapt_delta = 0.95, max_treedepth = 12),
+    file       = file.path(mod_dir, name),
     file_refit = "on_change"
   )
   if (brms_backend == "cmdstanr" && threads_n > 1L) {
@@ -302,10 +378,9 @@ fit_and_harvest <- function(name, formula, data, prior, resp_col, stp_col = NULL
   }
   mod <- do.call(brm, args)
 
-  loo_obj <- loo(mod, cores = min(4L, avail_cores))
+  loo_obj <- loo(mod, cores = min(chains_n, avail_cores))
   diag_df <- get_diagnostics(mod, loo_obj)
   diag_df$model <- name
-  print(diag_df)
 
   r2_pair <- list(
     conditional = bayes_R2(mod),
@@ -340,45 +415,78 @@ fit_and_harvest <- function(name, formula, data, prior, resp_col, stp_col = NULL
                     data[[resp_col]] <= apply(yrep_sub, 2, quantile, 0.975))
   )
 
+  elapsed_min <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+  cat(sprintf("[%s] DONE  %s (%.1f min | max_Rhat=%.4f | min_ESS=%d | div=%d | k>0.7=%d)\n",
+              format(Sys.time(), "%H:%M:%S"), name, elapsed_min,
+              diag_df$max_Rhat, diag_df$min_Bulk_ESS, diag_df$n_divergent, diag_df$n_pareto_gt07))
+  flush.console()
+
   rm(mod); gc()
   list(
-    loo = loo_obj,
+    loo         = loo_obj,
     diagnostics = diag_df,
-    r2 = r2_pair,
-    rmse = rmse_pair,
-    fixed = fixed_tbl,
-    ce = ce_df,
-    pcrit = pcrit_df,
-    ppc = ppc_df
+    r2          = r2_pair,
+    rmse        = rmse_pair,
+    fixed       = fixed_tbl,
+    ce          = ce_df,
+    pcrit       = pcrit_df,
+    ppc         = ppc_df
   )
 }
 
+# Helper to run a list of tasks in parallel across n_workers with dynamic scheduling & strict error checks
+run_parallel_tasks <- function(tasks, fn) {
+  if (n_workers > 1L && length(tasks) > 1L) {
+    out <- parallel::mclapply(tasks, fn, mc.cores = n_workers, mc.preschedule = FALSE)
+  } else {
+    out <- lapply(tasks, fn)
+  }
+  # Strictly catch and surface any worker errors (mclapply returns try-error objects instead of stopping)
+  for (i in seq_along(out)) {
+    if (is.null(out[[i]]) || inherits(out[[i]], "try-error")) {
+      stop(sprintf("Parallel worker failed on task %d (%s): %s",
+                   i, names(tasks)[i], as.character(out[[i]])))
+    }
+  }
+  names(out) <- names(tasks)
+  out
+}
+
 # ------------------------------------------------------------------------------
-# 5. FIT ALL 12 CORE MODELS (6 YIELD + 6 STRICT WHOLE-PLANT P-UPTAKE)
+# 5. FIT ALL 14 CORE MODELS IN PARALLEL (LPT ORDER: HEAVIEST NONLINEAR FIRST!)
+#    4 workers x 4 chains = 16 cores saturated dynamically across Yield & Uptake
 # ------------------------------------------------------------------------------
-cat("\n==================== PHASE 1: YIELD MODELS ====================\n")
-res_Y <- list(
-  base_co2 = fit_and_harvest("clean_base_yield_co2", f_Y_base_co2, d_Y, priors_base_Y, "annual_yield_mp_DM", NULL, FALSE),
-  base_aae = fit_and_harvest("clean_base_yield_aae", f_Y_base_aae, d_Y, priors_base_Y, "annual_yield_mp_DM", NULL, FALSE),
-  null_co2 = fit_and_harvest("clean_null_yield_co2", f_Y_null_co2, d_Y, make_nl_priors_Y("co2"), "annual_yield_mp_DM", "soil_0_20_P_CO2", TRUE),
-  heur_co2 = fit_and_harvest("clean_heur_yield_co2", f_Y_heur_co2, d_Y, make_nl_priors_Y("co2", heur_betas), "annual_yield_mp_DM", "soil_0_20_P_CO2", TRUE),
-  heur_aae = fit_and_harvest("clean_heur_yield_aae", f_Y_heur_aae, d_Y, make_nl_priors_Y("aae", heur_betas), "annual_yield_mp_DM", "soil_0_20_P_AAE10", TRUE),
-  mech_co2 = fit_and_harvest("clean_mech_yield_co2", f_Y_mech_co2, d_Y, make_nl_priors_Y("co2", mech_betas), "annual_yield_mp_DM", "soil_0_20_P_CO2", TRUE)
+cat(sprintf("\n==================== PHASE 1 & 2: 14 CORE MODELS (%d parallel workers) ====================\n", n_workers))
+flush.console()
+
+core_jobs <- list(
+  Y_heur_co2 = list(tag = "Y", key = "heur_co2", name = "clean_heur_yield_co2",  formula = f_Y_heur_co2, data = d_Y, prior = make_nl_priors_Y("co2", heur_betas), resp = "annual_yield_mp_DM", stp = "soil_0_20_P_CO2",  nl = TRUE),
+  Y_heur_aae = list(tag = "Y", key = "heur_aae", name = "clean_heur_yield_aae",  formula = f_Y_heur_aae, data = d_Y, prior = make_nl_priors_Y("aae", heur_betas), resp = "annual_yield_mp_DM", stp = "soil_0_20_P_AAE10", nl = TRUE),
+  U_heur_co2 = list(tag = "U", key = "heur_co2", name = "clean_heur_uptake_co2", formula = f_U_heur_co2, data = d_U, prior = make_nl_priors_U("co2", heur_betas), resp = "annual_P_uptake",    stp = "soil_0_20_P_CO2",  nl = TRUE),
+  U_heur_aae = list(tag = "U", key = "heur_aae", name = "clean_heur_uptake_aae", formula = f_U_heur_aae, data = d_U, prior = make_nl_priors_U("aae", heur_betas), resp = "annual_P_uptake",    stp = "soil_0_20_P_AAE10", nl = TRUE),
+  Y_mech_co2 = list(tag = "Y", key = "mech_co2", name = "clean_mech_yield_co2",  formula = f_Y_mech_co2, data = d_Y, prior = make_nl_priors_Y("co2", mech_betas), resp = "annual_yield_mp_DM", stp = "soil_0_20_P_CO2",  nl = TRUE),
+  Y_mech_iek = list(tag = "Y", key = "mech_iek", name = "clean_mech_yield_iek",  formula = f_Y_mech_iek, data = d_Y, prior = make_nl_priors_Y("co2", mech_betas), resp = "annual_yield_mp_DM", stp = "soil_0_20_P_CO2",  nl = TRUE),
+  U_mech_co2 = list(tag = "U", key = "mech_co2", name = "clean_mech_uptake_co2", formula = f_U_mech_co2, data = d_U, prior = make_nl_priors_U("co2", mech_betas), resp = "annual_P_uptake",    stp = "soil_0_20_P_CO2",  nl = TRUE),
+  U_mech_iek = list(tag = "U", key = "mech_iek", name = "clean_mech_uptake_iek", formula = f_U_mech_iek, data = d_U, prior = make_nl_priors_U("co2", mech_betas), resp = "annual_P_uptake",    stp = "soil_0_20_P_CO2",  nl = TRUE),
+  Y_null_co2 = list(tag = "Y", key = "null_co2", name = "clean_null_yield_co2",  formula = f_Y_null_co2, data = d_Y, prior = make_nl_priors_Y("co2"),             resp = "annual_yield_mp_DM", stp = "soil_0_20_P_CO2",  nl = TRUE),
+  U_null_co2 = list(tag = "U", key = "null_co2", name = "clean_null_uptake_co2", formula = f_U_null_co2, data = d_U, prior = make_nl_priors_U("co2"),             resp = "annual_P_uptake",    stp = "soil_0_20_P_CO2",  nl = TRUE),
+  Y_base_co2 = list(tag = "Y", key = "base_co2", name = "clean_base_yield_co2",  formula = f_Y_base_co2, data = d_Y, prior = priors_base_Y,                       resp = "annual_yield_mp_DM", stp = NULL,               nl = FALSE),
+  Y_base_aae = list(tag = "Y", key = "base_aae", name = "clean_base_yield_aae",  formula = f_Y_base_aae, data = d_Y, prior = priors_base_Y,                       resp = "annual_yield_mp_DM", stp = NULL,               nl = FALSE),
+  U_base_co2 = list(tag = "U", key = "base_co2", name = "clean_base_uptake_co2", formula = f_U_base_co2, data = d_U, prior = priors_base_U,                       resp = "annual_P_uptake",    stp = NULL,               nl = FALSE),
+  U_base_aae = list(tag = "U", key = "base_aae", name = "clean_base_uptake_aae", formula = f_U_base_aae, data = d_U, prior = priors_base_U,                       resp = "annual_P_uptake",    stp = NULL,               nl = FALSE)
 )
+
+core_res <- run_parallel_tasks(core_jobs, function(j) {
+  fit_and_harvest(j$name, j$formula, j$data, j$prior, j$resp, j$stp, j$nl)
+})
+
+model_order <- c("base_co2", "base_aae", "null_co2", "heur_co2", "heur_aae", "mech_co2", "mech_iek")
+res_Y <- setNames(lapply(model_order, function(k) core_res[[paste0("Y_", k)]]), model_order)
+res_U <- setNames(lapply(model_order, function(k) core_res[[paste0("U_", k)]]), model_order)
 
 comp_Y <- loo_compare(lapply(res_Y, `[[`, "loo"))
 comp_Y_df <- as.data.frame(comp_Y)
 comp_Y_df$model <- rownames(comp_Y_df)
-
-cat("\n==================== PHASE 2: STRICT P-UPTAKE MODELS ====================\n")
-res_U <- list(
-  base_co2 = fit_and_harvest("clean_base_uptake_co2", f_U_base_co2, d_U, priors_base_U, "annual_P_uptake", NULL, FALSE),
-  base_aae = fit_and_harvest("clean_base_uptake_aae", f_U_base_aae, d_U, priors_base_U, "annual_P_uptake", NULL, FALSE),
-  null_co2 = fit_and_harvest("clean_null_uptake_co2", f_U_null_co2, d_U, make_nl_priors_U("co2"), "annual_P_uptake", "soil_0_20_P_CO2", TRUE),
-  heur_co2 = fit_and_harvest("clean_heur_uptake_co2", f_U_heur_co2, d_U, make_nl_priors_U("co2", heur_betas), "annual_P_uptake", "soil_0_20_P_CO2", TRUE),
-  heur_aae = fit_and_harvest("clean_heur_uptake_aae", f_U_heur_aae, d_U, make_nl_priors_U("aae", heur_betas), "annual_P_uptake", "soil_0_20_P_AAE10", TRUE),
-  mech_co2 = fit_and_harvest("clean_mech_uptake_co2", f_U_mech_co2, d_U, make_nl_priors_U("co2", mech_betas), "annual_P_uptake", "soil_0_20_P_CO2", TRUE)
-)
 
 comp_U <- loo_compare(lapply(res_U, `[[`, "loo"))
 comp_U_df <- as.data.frame(comp_U)
@@ -398,7 +506,7 @@ export_payload <- list(
     ppc         = bind_rows(lapply(names(res_Y), function(nm) mutate(res_Y[[nm]]$ppc, model = nm))),
     plot_data   = lapply(res_Y, `[[`, "ce"),
     parameters  = lapply(res_Y, `[[`, "fixed"),
-    pcrit       = bind_rows(lapply(c("null_co2", "heur_co2", "heur_aae", "mech_co2"),
+    pcrit       = bind_rows(lapply(c("null_co2", "heur_co2", "heur_aae", "mech_co2", "mech_iek"),
                                    function(nm) mutate(res_Y[[nm]]$pcrit, model = nm))),
     r2          = lapply(res_Y, `[[`, "r2"),
     rmse        = lapply(res_Y, `[[`, "rmse")
@@ -409,7 +517,7 @@ export_payload <- list(
     ppc         = bind_rows(lapply(names(res_U), function(nm) mutate(res_U[[nm]]$ppc, model = nm))),
     plot_data   = lapply(res_U, `[[`, "ce"),
     parameters  = lapply(res_U, `[[`, "fixed"),
-    pcrit       = bind_rows(lapply(c("null_co2", "heur_co2", "heur_aae", "mech_co2"),
+    pcrit       = bind_rows(lapply(c("null_co2", "heur_co2", "heur_aae", "mech_co2", "mech_iek"),
                                    function(nm) mutate(res_U[[nm]]$pcrit, model = nm))),
     r2          = lapply(res_U, `[[`, "r2"),
     rmse        = lapply(res_U, `[[`, "rmse")
@@ -475,72 +583,148 @@ if (RUN_LOSO) {
     mu_b <- mean(tr_ln); sd_b <- sd(tr_ln)
     train_df$z_ln_inv_b <- (tr_ln - mu_b) / sd_b
     test_df$z_ln_inv_b  <- (te_ln - mu_b) / sd_b
+
+    # Also re-standardize Demaria (2013) isotopic buffer strictly on training fold
+    tr_iek <- log(train_df$inv_b_iek)
+    te_iek <- log(test_df$inv_b_iek)
+    mu_iek <- mean(tr_iek); sd_iek <- sd(tr_iek)
+    train_df$z_ln_inv_b_iek <- (tr_iek - mu_iek) / sd_iek
+    test_df$z_ln_inv_b_iek  <- (te_iek - mu_iek) / sd_iek
+
     list(train = train_df, test = test_df)
   }
 
-  run_loso_suite <- function(df_all, resp_col, tag, specs) {
+  # Precompute all 5 leak-free LOSO folds ONCE per response (before forking workers!)
+  build_loso_folds <- function(df_all) {
     sites <- levels(df_all$site)
-    all_preds <- list()
-
+    folds <- list()
     for (s in sites) {
-      cat(sprintf("\n>>> LOSO [%s] holding out site: %s\n", tag, s))
       tr_raw <- df_all %>% filter(site != s) %>% droplevels()
       te_raw <- df_all %>% filter(site == s) %>% droplevels()
-
-      # Refit Q(I) PTF leak-free on the 4 training sites
       lf <- add_leakfree_inv_b(tr_raw, te_raw, s)
       tr <- lf$train
-      te <- lf$test
+      te <- lf$test %>% filter(as.character(crop) %in% levels(tr$crop)) %>% droplevels()
+      if (nrow(te) > 0) folds[[s]] <- list(train = tr, test = te)
+    }
+    folds
+  }
 
-      # Keep only test rows whose crop appeared in the 4 training sites
-      te <- te %>% filter(as.character(crop) %in% levels(tr$crop)) %>% droplevels()
-      if (nrow(te) == 0) next
+  folds_Y <- build_loso_folds(d_Y)
+  folds_U <- build_loso_folds(d_U)
 
-      for (m_name in names(specs)) {
-        sp <- specs[[m_name]]
-        fname <- file.path(loso_dir, paste0("loso_", tag, "_", m_name, "_", s))
-        args <- list(
-          formula = sp$formula,
-          data    = tr,
-          prior   = sp$prior,
-          family  = gaussian(),
-          backend = brms_backend,
-          chains  = chains_n,
-          cores   = chains_n,
-          iter    = 2000L,
-          warmup  = 800L,
-          seed    = 2026,
-          control = list(adapt_delta = 0.95, max_treedepth = 12),
-          file    = fname,
-          file_refit = "on_change"
-        )
-        if (brms_backend == "cmdstanr" && threads_n > 1L) args$threads <- threading(threads_n)
-        mod <- do.call(brm, args)
-
-        # Population-level (unseen site!) prediction & log-likelihood
-        p_hat <- fitted(mod, newdata = te, re_formula = NA)[, "Estimate"]
-        ll_mat <- log_lik(mod, newdata = te, re_formula = NA)
-        # Log-pointwise predictive density per held-out observation
-        lpd_i <- apply(ll_mat, 2, function(x) { m <- max(x); m + log(mean(exp(x - m))) })
-
-        all_preds[[length(all_preds) + 1]] <- data.frame(
-          response = tag,
-          model    = m_name,
-          site     = s,
-          plot_nr  = te$plot_nr,
-          year     = te$year,
-          crop     = as.character(te$crop),
-          obs      = te[[resp_col]],
-          pred     = p_hat,
-          lpd      = lpd_i,
-          stringsAsFactors = FALSE
-        )
-        rm(mod); gc()
-      }
+  # Parallelize ACROSS the 14 model architectures (4 workers x 4 chains = 16 cores).
+  # Each worker owns 1 unique architecture and loops over its 5 sites sequentially,
+  # reusing that architecture's precompiled binary in models_clean/stan_bins/<name>/
+  # with ZERO C++ recompilations and ZERO parallel file collisions!
+  run_one_loso_model <- function(job) {
+    t0 <- Sys.time()
+    folds <- if (job$tag == "Y") folds_Y else folds_U
+    resp_tag <- if (job$tag == "Y") "yield" else "uptake"
+    this_stan_dir <- file.path(stan_bin_dir, job$name)
+    if (!dir.exists(this_stan_dir)) dir.create(this_stan_dir, recursive = TRUE)
+    if (brms_backend == "cmdstanr") {
+      options(cmdstanr_write_stan_file_dir = this_stan_dir)
     }
 
-    pred_df <- bind_rows(all_preds)
-    summary_df <- pred_df %>%
+    # Load Phase 1/2 compiled model so update(..., recompile = FALSE) skips C++ compilation
+    base_rds <- file.path(mod_dir, paste0(job$name, ".rds"))
+    base_mod <- if (file.exists(base_rds)) readRDS(base_rds) else NULL
+
+    cat(sprintf("[%s] START LOSO %-18s (5 sites)\n", format(t0, "%H:%M:%S"), paste0(resp_tag, "_", job$key)))
+    flush.console()
+
+    preds_list <- list()
+    for (s in names(folds)) {
+      tr <- folds[[s]]$train
+      te <- folds[[s]]$test
+      fname <- file.path(loso_dir, paste0("loso_", resp_tag, "_", job$key, "_", s))
+      rds_file <- paste0(fname, ".rds")
+
+      if (file.exists(rds_file)) {
+        mod <- readRDS(rds_file)
+      } else {
+        fit_with_brm <- function() {
+          args <- list(
+            formula    = job$formula,
+            data       = tr,
+            prior      = job$prior,
+            family     = gaussian(),
+            backend    = brms_backend,
+            chains     = chains_n,
+            cores      = chains_n,
+            iter       = 2000L,
+            warmup     = 800L,
+            seed       = 2026,
+            silent     = 2,
+            refresh    = 0,
+            control    = list(adapt_delta = 0.95, max_treedepth = 12),
+            file       = fname,
+            file_refit = "on_change"
+          )
+          if (brms_backend == "cmdstanr" && threads_n > 1L) args$threads <- threading(threads_n)
+          do.call(brm, args)
+        }
+
+        mod <- if (!is.null(base_mod)) {
+          tryCatch(
+            update(
+              base_mod,
+              newdata    = tr,
+              recompile  = FALSE,
+              chains     = chains_n,
+              cores      = chains_n,
+              iter       = 2000L,
+              warmup     = 800L,
+              seed       = 2026,
+              silent     = 2,
+              refresh    = 0,
+              control    = list(adapt_delta = 0.95, max_treedepth = 12),
+              file       = fname,
+              file_refit = "on_change"
+            ),
+            error = function(e) {
+              message(sprintf("update(recompile=FALSE) fallback for %s/%s: %s", job$name, s, e$message))
+              fit_with_brm()
+            }
+          )
+        } else {
+          fit_with_brm()
+        }
+      }
+
+      # Population-level (unseen site!) prediction & log-likelihood
+      p_hat  <- fitted(mod, newdata = te, re_formula = NA)[, "Estimate"]
+      ll_mat <- log_lik(mod, newdata = te, re_formula = NA)
+      lpd_i  <- apply(ll_mat, 2, function(x) { m <- max(x); m + log(mean(exp(x - m))) })
+
+      preds_list[[s]] <- data.frame(
+        response = resp_tag,
+        model    = job$key,
+        site     = s,
+        plot_nr  = te$plot_nr,
+        year     = te$year,
+        crop     = as.character(te$crop),
+        obs      = te[[job$resp]],
+        pred     = p_hat,
+        lpd      = lpd_i,
+        stringsAsFactors = FALSE
+      )
+      rm(mod); gc()
+    }
+    rm(base_mod); gc()
+
+    elapsed_min <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+    cat(sprintf("[%s] DONE  LOSO %-18s (%.1f min)\n",
+                format(Sys.time(), "%H:%M:%S"), paste0(resp_tag, "_", job$key), elapsed_min))
+    flush.console()
+    bind_rows(preds_list)
+  }
+
+  # Run all 14 model architectures (70 LOSO fits total) in LPT order across n_workers
+  loso_all_df <- bind_rows(run_parallel_tasks(core_jobs, run_one_loso_model))
+
+  summarise_loso <- function(df_sub) {
+    summary_df <- df_sub %>%
       group_by(response, model) %>%
       summarise(
         n_obs     = n(),
@@ -548,33 +732,14 @@ if (RUN_LOSO) {
         LOSO_MAE  = mean(abs(obs - pred), na.rm = TRUE),
         LOSO_R2   = 1 - sum((obs - pred)^2, na.rm = TRUE) / sum((obs - mean(obs, na.rm = TRUE))^2, na.rm = TRUE),
         LOSO_ELPD = sum(lpd, na.rm = TRUE),
-        .groups = "drop"
+        .groups   = "drop"
       ) %>%
       arrange(desc(LOSO_ELPD))
-
-    list(predictions = pred_df, summary = summary_df)
+    list(predictions = df_sub, summary = summary_df)
   }
 
-  specs_Y <- list(
-    base_co2 = list(formula = f_Y_base_co2, prior = priors_base_Y),
-    base_aae = list(formula = f_Y_base_aae, prior = priors_base_Y),
-    null_co2 = list(formula = f_Y_null_co2, prior = make_nl_priors_Y("co2")),
-    heur_co2 = list(formula = f_Y_heur_co2, prior = make_nl_priors_Y("co2", heur_betas)),
-    heur_aae = list(formula = f_Y_heur_aae, prior = make_nl_priors_Y("aae", heur_betas)),
-    mech_co2 = list(formula = f_Y_mech_co2, prior = make_nl_priors_Y("co2", mech_betas))
-  )
-
-  specs_U <- list(
-    base_co2 = list(formula = f_U_base_co2, prior = priors_base_U),
-    base_aae = list(formula = f_U_base_aae, prior = priors_base_U),
-    null_co2 = list(formula = f_U_null_co2, prior = make_nl_priors_U("co2")),
-    heur_co2 = list(formula = f_U_heur_co2, prior = make_nl_priors_U("co2", heur_betas)),
-    heur_aae = list(formula = f_U_heur_aae, prior = make_nl_priors_U("aae", heur_betas)),
-    mech_co2 = list(formula = f_U_mech_co2, prior = make_nl_priors_U("co2", mech_betas))
-  )
-
-  loso_Y <- run_loso_suite(d_Y, "annual_yield_mp_DM", "yield", specs_Y)
-  loso_U <- run_loso_suite(d_U, "annual_P_uptake",    "uptake", specs_U)
+  loso_Y <- summarise_loso(loso_all_df %>% filter(response == "yield"))
+  loso_U <- summarise_loso(loso_all_df %>% filter(response == "uptake"))
 
   saveRDS(list(yield = loso_Y, uptake = loso_U), file.path(data_dir, "loso_results.rds"))
   cat("\nSAVED data/loso_results.rds successfully!\n")

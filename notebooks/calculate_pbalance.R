@@ -48,14 +48,15 @@ calc_metrics <- function(obs, pred) {
   )
 }
 
-# Load all 6 converged Bayesian Uptake models and generate conditional + marginal predictions
+# Load all 7 converged Bayesian Uptake models and generate conditional + marginal predictions
 model_files <- c(
   base_co2 = "clean_base_uptake_co2.rds",
   base_aae = "clean_base_uptake_aae.rds",
   null_co2 = "clean_null_uptake_co2.rds",
   heur_co2 = "clean_heur_uptake_co2.rds",
   heur_aae = "clean_heur_uptake_aae.rds",
-  mech_co2 = "clean_mech_uptake_co2.rds"
+  mech_co2 = "clean_mech_uptake_co2.rds",
+  mech_iek = "clean_mech_uptake_iek.rds"
 )
 
 preds_cond <- list(grud_norm = d_eval$P_up_norm)
