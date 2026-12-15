@@ -22,7 +22,11 @@ suppressPackageStartupMessages({
 
 root_dir <- if (file.exists("data/D_agro_clean.rds")) "." else ".."
 data_dir <- file.path(root_dir, "data")
-mod_dir  <- file.path(root_dir, "models_clean")
+mod_dir  <- if (dir.exists(file.path(root_dir, "models_hill"))) {
+  file.path(root_dir, "models_hill")
+} else {
+  file.path(root_dir, "models_clean")
+}
 
 d_agro <- readRDS(file.path(data_dir, "D_agro_clean.rds"))
 d_kin  <- readRDS(file.path(data_dir, "D_kin59_clean.rds"))

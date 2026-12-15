@@ -35,9 +35,10 @@ brms_backend <- if (use_cmdstan) "cmdstanr" else "rstan"
 cat("Using brms backend:", brms_backend, "\n")
 
 # Resolve paths cleanly from either repo root or notebooks/
+# Use dedicated models_hill/ directory so old pre-Hill fits in models_clean/ are never accidentally reloaded!
 root_dir     <- if (file.exists("data/D_agro_clean.rds")) "." else ".."
 data_dir     <- file.path(root_dir, "data")
-mod_dir      <- file.path(root_dir, "models_clean")
+mod_dir      <- file.path(root_dir, "models_hill")
 stan_bin_dir <- file.path(mod_dir, "stan_bins")
 status_dir   <- file.path(mod_dir, ".status")
 if (!dir.exists(mod_dir))      dir.create(mod_dir, recursive = TRUE)
@@ -140,15 +141,17 @@ priors_base_U <- c(
   prior(normal(1.5, 1.5), class = "b", dpar = "sigma")
 )
 
-# Single vectorized lnK linear predictor (10-15x faster Stan autodiff than 8 separate nlpars!):
+# Single vectorized lnK linear predictor + shared Hill/smooth-Liebig curvature gamma = exp(lnGamma)
 #   normal(0, 0.5) on all standardized z_* covariates inside lnK
 #   normal(-0.5, 1.5) [CO2] or normal(3.5, 1.5) [AAE10] on crop* intercepts inside lnK
+#   normal(0, 0.5) on lnGamma -> prior median gamma = 1.0 (Michaelis-Menten), 95% CI [0.37, 2.72]
 make_nl_priors_Y <- function(stp_type = c("co2", "aae"), has_covs = TRUE, crops = levels(d_Y$crop)) {
   stp_type <- match.arg(stp_type)
   lnk_str <- if (stp_type == "co2") "normal(-0.5, 1.5)" else "normal(3.5, 1.5)"
   pr <- c(
     prior(normal(100, 80), nlpar = "A", lb = 0),
     prior(normal(0.5, 1.5), nlpar = "alpha"),
+    prior(normal(0.0, 0.5), nlpar = "lnGamma"),
     prior(exponential(0.1), class = "sd", nlpar = "A"),
     prior(normal(2.0, 1.5), class = "b", dpar = "sigma")
   )
@@ -169,6 +172,7 @@ make_nl_priors_U <- function(stp_type = c("co2", "aae"), has_covs = TRUE, crops 
   pr <- c(
     prior(normal(35, 25), nlpar = "Vmax", lb = 0),
     prior(normal(0.0, 1.5), nlpar = "alpha"),
+    prior(normal(0.0, 0.5), nlpar = "lnGamma"),
     prior(exponential(0.2), class = "sd", nlpar = "Vmax"),
     prior(normal(1.5, 1.5), class = "b", dpar = "sigma")
   )
@@ -184,61 +188,65 @@ make_nl_priors_U <- function(stp_type = c("co2", "aae"), has_covs = TRUE, crops 
 }
 
 # ------------------------------------------------------------------------------
-# 3. MODEL FORMULAS (100% Symmetric, Vectorized Single-lnK & Algebraically Exact)
+# 3. MODEL FORMULAS (100% Symmetric, Fair Hill Curvature & Unconfounded b(I_ref))
 # ------------------------------------------------------------------------------
-# Algebraic identity (verified to 2.2e-16):
-#   ((1 / (1 + exp(-alpha))) * exp(lnK) + STP) / (exp(lnK) + STP)
-#     == 1 - 1 / ((1 + exp(alpha)) * (1 + STP * exp(-lnK)))
-# Evaluates ONE X_lnK * b_lnK matrix multiply and ONE exp(-lnK) per row instead
-# of 8 scalar nlpar loops + 2 exp() calls (~10-15x faster HMC gradients!).
-# Crop-specific heteroskedastic residual SD: sigma ~ crop - 1
+# Hill / smooth-Liebig generalization of Michaelis-Menten (collapses to exact MM at gamma=1):
+#   mu = A * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(STP) - lnK)))))
+# Every nonlinear model shares the exact same free curvature exponent gamma = exp(lnGamma)
+# AND mechanistic models use fixed-intensity intrinsic buffers b(I_ref = 0.5 mg P/kg)
+# so soil buffering cannot hijack curve steepness!
 
 f_Y_base_co2 <- bf(annual_yield_mp_DM ~ Y_ref_DM * Class_CO2 + (1 | site/year_f), sigma ~ crop - 1)
 f_Y_base_aae <- bf(annual_yield_mp_DM ~ Y_ref_DM * Class_AAE + (1 | site/year_f), sigma ~ crop - 1)
 
 f_Y_null_co2 <- bf(
-  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_CO2 * exp(-lnK)))),
-  A     ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1,
-  sigma ~ crop - 1,
+  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_CO2) - lnK))))),
+  A       ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
 f_Y_heur_co2 <- bf(
-  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_CO2 * exp(-lnK)))),
-  A     ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1 + z_pH + z_ln_clay + z_ln_Corg + z_ln_Ca + z_fert_N + z_juv_temp + z_juv_prec,
-  sigma ~ crop - 1,
+  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_CO2) - lnK))))),
+  A       ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1 + z_pH + z_ln_clay + z_ln_Corg + z_ln_Ca + z_fert_N + z_juv_temp + z_juv_prec,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
 f_Y_heur_aae <- bf(
-  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_AAE10 * exp(-lnK)))),
-  A     ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1 + z_pH + z_ln_clay + z_ln_Corg + z_ln_Ca + z_fert_N + z_juv_temp + z_juv_prec,
-  sigma ~ crop - 1,
+  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_AAE10) - lnK))))),
+  A       ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1 + z_pH + z_ln_clay + z_ln_Corg + z_ln_Ca + z_fert_N + z_juv_temp + z_juv_prec,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
 f_Y_mech_co2 <- bf(
-  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_CO2 * exp(-lnK)))),
-  A     ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1 + z_ln_inv_b + z_ln_k_site + z_fert_N + z_juv_temp + z_juv_prec,
-  sigma ~ crop - 1,
+  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_CO2) - lnK))))),
+  A       ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1 + z_ln_inv_b_ref + z_ln_k_site + z_fert_N + z_juv_temp + z_juv_prec,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
-# AAE10-free isotopic sensitivity model: replaces routine dual-test b_ptf with Demaria (2013) IEK buffer b_iek_diff
+# AAE10-free isotopic sensitivity model: Demaria (2013) IEK buffer evaluated at fixed I_ref = 0.5 mg P/kg
 f_Y_mech_iek <- bf(
-  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_CO2 * exp(-lnK)))),
-  A     ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1 + z_ln_inv_b_iek + z_ln_k_site + z_fert_N + z_juv_temp + z_juv_prec,
-  sigma ~ crop - 1,
+  annual_yield_mp_DM ~ A * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_CO2) - lnK))))),
+  A       ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1 + z_ln_inv_b_iek_ref + z_ln_k_site + z_fert_N + z_juv_temp + z_juv_prec,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
@@ -247,47 +255,52 @@ f_U_base_co2 <- bf(annual_P_uptake ~ P_up_norm * Class_CO2 + (1 | site/year_f), 
 f_U_base_aae <- bf(annual_P_uptake ~ P_up_norm * Class_AAE + (1 | site/year_f), sigma ~ crop - 1)
 
 f_U_null_co2 <- bf(
-  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_CO2 * exp(-lnK)))),
-  Vmax  ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1,
-  sigma ~ crop - 1,
+  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_CO2) - lnK))))),
+  Vmax    ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
 f_U_heur_co2 <- bf(
-  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_CO2 * exp(-lnK)))),
-  Vmax  ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1 + z_pH + z_ln_clay + z_ln_Corg + z_ln_Ca + z_fert_N + z_juv_temp + z_juv_prec,
-  sigma ~ crop - 1,
+  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_CO2) - lnK))))),
+  Vmax    ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1 + z_pH + z_ln_clay + z_ln_Corg + z_ln_Ca + z_fert_N + z_juv_temp + z_juv_prec,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
 f_U_heur_aae <- bf(
-  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_AAE10 * exp(-lnK)))),
-  Vmax  ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1 + z_pH + z_ln_clay + z_ln_Corg + z_ln_Ca + z_fert_N + z_juv_temp + z_juv_prec,
-  sigma ~ crop - 1,
+  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_AAE10) - lnK))))),
+  Vmax    ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1 + z_pH + z_ln_clay + z_ln_Corg + z_ln_Ca + z_fert_N + z_juv_temp + z_juv_prec,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
 f_U_mech_co2 <- bf(
-  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_CO2 * exp(-lnK)))),
-  Vmax  ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1 + z_ln_inv_b + z_ln_k_site + z_fert_N + z_juv_temp + z_juv_prec,
-  sigma ~ crop - 1,
+  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_CO2) - lnK))))),
+  Vmax    ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1 + z_ln_inv_b_ref + z_ln_k_site + z_fert_N + z_juv_temp + z_juv_prec,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
 f_U_mech_iek <- bf(
-  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + soil_0_20_P_CO2 * exp(-lnK)))),
-  Vmax  ~ crop - 1 + (1 | site/year_f),
-  alpha ~ crop - 1,
-  lnK   ~ crop - 1 + z_ln_inv_b_iek + z_ln_k_site + z_fert_N + z_juv_temp + z_juv_prec,
-  sigma ~ crop - 1,
+  annual_P_uptake ~ Vmax * (1 - 1 / ((1 + exp(alpha)) * (1 + exp(exp(lnGamma) * (log(soil_0_20_P_CO2) - lnK))))),
+  Vmax    ~ crop - 1 + (1 | site/year_f),
+  alpha   ~ crop - 1,
+  lnK     ~ crop - 1 + z_ln_inv_b_iek_ref + z_ln_k_site + z_fert_N + z_juv_temp + z_juv_prec,
+  lnGamma ~ 1,
+  sigma   ~ crop - 1,
   nl = TRUE
 )
 
@@ -314,13 +327,14 @@ make_smart_inits <- function(formula, data, prior, resp_col, stp_col = NULL, is_
     lnk_vec  <- c(rep(lnk0, length(crops)) + rnorm(length(crops), 0, 0.15),
                   rnorm(max(0L, sd_obj$K_lnK - length(crops)), 0, 0.05))
     init_i <- list(
-      b_alpha = rep(a0, sd_obj$K_alpha) + rnorm(sd_obj$K_alpha, 0, 0.15),
-      b_lnK   = lnk_vec,
-      b_sigma = log(pmax(1.0, 0.35 * as.numeric(c_sd))) + rnorm(sd_obj$K_sigma, 0, 0.05),
-      sd_1    = array(pmax(0.5, 0.05 * mean(c_med)) * exp(rnorm(1, 0, 0.1)), dim = 1),
-      sd_2    = array(pmax(1.0, 0.15 * mean(c_med)) * exp(rnorm(1, 0, 0.1)), dim = 1),
-      z_1     = matrix(rnorm(sd_obj$N_1, 0, 0.05), nrow = 1, ncol = sd_obj$N_1),
-      z_2     = matrix(rnorm(sd_obj$N_2, 0, 0.05), nrow = 1, ncol = sd_obj$N_2)
+      b_alpha   = rep(a0, sd_obj$K_alpha) + rnorm(sd_obj$K_alpha, 0, 0.15),
+      b_lnK     = lnk_vec,
+      b_lnGamma = array(rnorm(1, 0.2, 0.05), dim = 1),
+      b_sigma   = log(pmax(1.0, 0.35 * as.numeric(c_sd))) + rnorm(sd_obj$K_sigma, 0, 0.05),
+      sd_1      = array(pmax(0.5, 0.05 * mean(c_med)) * exp(rnorm(1, 0, 0.1)), dim = 1),
+      sd_2      = array(pmax(1.0, 0.15 * mean(c_med)) * exp(rnorm(1, 0, 0.1)), dim = 1),
+      z_1       = matrix(rnorm(sd_obj$N_1, 0, 0.05), nrow = 1, ncol = sd_obj$N_1),
+      z_2       = matrix(rnorm(sd_obj$N_2, 0, 0.05), nrow = 1, ncol = sd_obj$N_2)
     )
     if (is_Y) {
       init_i$b_A <- ceil_vec
@@ -355,11 +369,13 @@ get_rmse_pair <- function(mod, y) {
   )
 }
 
-# Closed-form posterior P_crit at 95% ceiling: P_crit = K_eff * (0.95 - alpha) / 0.05
-# Evaluated at covariate mean (Z = 0 -> K_eff = exp(lnKbase)) per crop
+# Closed-form posterior Hill P_crit at 95% ceiling:
+#   P_crit = K_eff * (max(0, (0.95 - alpha) / 0.05))^(1 / gamma)
+# Evaluated at covariate mean (Z = 0 -> K_eff = exp(lnK_crop)) per crop
 extract_pcrit_crop <- function(mod, q_target = 0.95) {
   draws <- as_draws_df(mod)
   crops <- levels(mod$data$crop)
+  gamma_d <- if ("b_lnGamma_Intercept" %in% names(draws)) exp(draws[["b_lnGamma_Intercept"]]) else rep(1.0, nrow(draws))
   out <- lapply(crops, function(cr) {
     a_col <- paste0("b_alpha_crop", cr)
     k_col <- paste0("b_lnK_crop", cr)
@@ -367,7 +383,8 @@ extract_pcrit_crop <- function(mod, q_target = 0.95) {
     alpha_d <- plogis(draws[[a_col]])
     k_d     <- exp(draws[[k_col]])
     # If alpha >= q_target, crop reaches q_target even as STP -> 0 (P_crit = 0)
-    pc_d <- pmax(0, k_d * (q_target - alpha_d) / (1 - q_target))
+    ratio_d <- pmax(0, (q_target - alpha_d) / (1 - q_target))
+    pc_d <- ifelse(ratio_d <= 0, 0, k_d * (ratio_d^(1 / gamma_d)))
     data.frame(
       crop = cr,
       alpha_med = median(alpha_d),
@@ -376,6 +393,9 @@ extract_pcrit_crop <- function(mod, q_target = 0.95) {
       Kbase_med = median(k_d),
       Kbase_l95 = quantile(k_d, 0.025),
       Kbase_u95 = quantile(k_d, 0.975),
+      gamma_med = median(gamma_d),
+      gamma_l95 = quantile(gamma_d, 0.025),
+      gamma_u95 = quantile(gamma_d, 0.975),
       Pcrit95_med = median(pc_d),
       Pcrit95_l95 = quantile(pc_d, 0.025),
       Pcrit95_u95 = quantile(pc_d, 0.975),
@@ -415,7 +435,7 @@ fit_and_harvest <- function(name, formula, data, prior, resp_col, stp_col = NULL
     seed       = 2026,
     silent     = 0,
     refresh    = 200,
-    control    = list(adapt_delta = 0.90, max_treedepth = 10),
+    control    = list(adapt_delta = 0.95, max_treedepth = 10),
     file       = file.path(mod_dir, name),
     file_refit = "on_change"
   )
@@ -536,13 +556,28 @@ model_order <- c("base_co2", "base_aae", "null_co2", "heur_co2", "heur_aae", "me
 res_Y <- setNames(lapply(model_order, function(k) core_res[[paste0("Y_", k)]]), model_order)
 res_U <- setNames(lapply(model_order, function(k) core_res[[paste0("U_", k)]]), model_order)
 
-comp_Y <- loo_compare(lapply(res_Y, `[[`, "loo"))
-comp_Y_df <- as.data.frame(comp_Y)
-comp_Y_df$model <- rownames(comp_Y_df)
+# Robust named LOO comparison (immune to loo package versions that strip list names)
+compare_loo_named <- function(res_list) {
+  nms <- names(res_list)
+  loos <- setNames(lapply(nms, function(nm) {
+    lo <- res_list[[nm]]$loo
+    attr(lo, "model_name") <- nm
+    lo
+  }), nms)
+  cmp <- loo::loo_compare(x = loos)
+  df <- as.data.frame(cmp)
+  rn <- rownames(cmp)
+  if (is.null(rn) || !all(rn %in% nms)) {
+    elpd_vec <- sapply(loos, function(l) l$estimates["elpd_loo", "Estimate"])
+    rn <- sapply(df$elpd_loo, function(v) nms[which.min(abs(elpd_vec - v))])
+  }
+  df$model <- as.character(rn)
+  rownames(df) <- df$model
+  df
+}
 
-comp_U <- loo_compare(lapply(res_U, `[[`, "loo"))
-comp_U_df <- as.data.frame(comp_U)
-comp_U_df$model <- rownames(comp_U_df)
+comp_Y_df <- compare_loo_named(res_Y)
+comp_U_df <- compare_loo_named(res_U)
 
 # Save Phase 1 & 2 payload immediately (before LOSO-CV) so full results are safe!
 export_payload <- list(
@@ -621,27 +656,29 @@ if (RUN_LOSO) {
       if (n2 %in% names(cf)) return(unname(cf[n2]))
       0
     }
-    pred_invb <- function(df) {
+    # Evaluate intrinsic buffer capacity strictly at FIXED reference intensity I_ref = 0.5 mg P/kg
+    # so within-site P_CO2 cannot leak into b(I_ref) inside LOSO folds!
+    pred_invb_ref <- function(df) {
       df2 <- std_soil(df)
       inv_n <- pmax(0.05, gcf("ln_I") + gint("ln_I", "z_c_f") * df2$z_c_f + gint("ln_I", "z_p_f") * df2$z_p_f +
                           gint("ln_I", "z_o_f") * df2$z_o_f + gint("ln_I", "z_a_f") * df2$z_a_f)
       ln_Kf <- gcf("(Intercept)") + gcf("z_c_f") * df2$z_c_f + gcf("z_p_f") * df2$z_p_f +
                gcf("z_o_f") * df2$z_o_f + gcf("z_a_f") * df2$z_a_f
-      b_val <- exp(ln_Kf) * inv_n * (df2$soil_0_20_P_CO2^(inv_n - 1))
+      b_val <- exp(ln_Kf) * inv_n * (0.5^(inv_n - 1))
       log(1 / b_val)
     }
-    tr_ln <- pred_invb(train_df)
-    te_ln <- pred_invb(test_df)
+    tr_ln <- pred_invb_ref(train_df)
+    te_ln <- pred_invb_ref(test_df)
     mu_b <- mean(tr_ln); sd_b <- sd(tr_ln)
-    train_df$z_ln_inv_b <- (tr_ln - mu_b) / sd_b
-    test_df$z_ln_inv_b  <- (te_ln - mu_b) / sd_b
+    train_df$z_ln_inv_b_ref <- (tr_ln - mu_b) / sd_b
+    test_df$z_ln_inv_b_ref  <- (te_ln - mu_b) / sd_b
 
-    # Also re-standardize Demaria (2013) isotopic buffer strictly on training fold
-    tr_iek <- log(train_df$inv_b_iek)
-    te_iek <- log(test_df$inv_b_iek)
+    # Also re-standardize Demaria (2013) fixed-I_ref isotopic buffer strictly on training fold
+    tr_iek <- log(train_df$inv_b_iek_ref)
+    te_iek <- log(test_df$inv_b_iek_ref)
     mu_iek <- mean(tr_iek); sd_iek <- sd(tr_iek)
-    train_df$z_ln_inv_b_iek <- (tr_iek - mu_iek) / sd_iek
-    test_df$z_ln_inv_b_iek  <- (te_iek - mu_iek) / sd_iek
+    train_df$z_ln_inv_b_iek_ref <- (tr_iek - mu_iek) / sd_iek
+    test_df$z_ln_inv_b_iek_ref  <- (te_iek - mu_iek) / sd_iek
 
     list(train = train_df, test = test_df)
   }
@@ -718,7 +755,7 @@ if (RUN_LOSO) {
             seed       = 2026,
             silent     = 0,
             refresh    = 250,
-            control    = list(adapt_delta = 0.90, max_treedepth = 10),
+            control    = list(adapt_delta = 0.95, max_treedepth = 10),
             file       = fname,
             file_refit = "on_change"
           )
@@ -740,7 +777,7 @@ if (RUN_LOSO) {
               seed       = 2026,
               silent     = 0,
               refresh    = 250,
-              control    = list(adapt_delta = 0.90, max_treedepth = 10),
+              control    = list(adapt_delta = 0.95, max_treedepth = 10),
               file       = fname,
               file_refit = "on_change"
             ),

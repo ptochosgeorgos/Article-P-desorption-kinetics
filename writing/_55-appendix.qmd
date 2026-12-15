@@ -1,66 +1,25 @@
-# Appendix: Thermodynamic Correction of $P_{	ext{CO}_2}$ Extractions
+# Appendix: Evaluation of Thermodynamic Activity Corrections and Reproducibility
 
-## A.1. Intrinsic Ionic Strength of the $P_{	ext{CO}_2}$ Extractant
+## A.1. Evaluation and Exclusion of Davies Thermodynamic Activity Corrections
 
-Standard static soil test methods rely on the operational extraction of phosphorus. Strong extractants (e.g., Olsen P, P-AAE10) possess inherently high ionic strengths that dominate the soil matrix, complicating absolute thermodynamic comparisons without complex modeling. In contrast, the $P_{	ext{CO}_2}$ method utilizes a very weak extractant: water saturated with carbon dioxide at atmospheric pressure (1 atm) and 25 °C. 
+Strong routine phosphorus extractants such as $P_{\text{AAE10}}$ (0.5 M ammonium acetate, 0.5 M acetic acid, 0.02 M EDTA at pH 4.65) impose a high background ionic strength that masks native soil-solution chemistry. By contrast, the Swiss $P_{\text{CO}_2}$ extraction uses $\text{CO}_2$-saturated deionized water (1:2.5 soil-to-solution ratio, 6 bar $p_{\text{CO}_2}$, 1 h; Dirks and Scheffer, 1930; Demaria et al., 2005), whose solution composition is largely governed by dissolved native soil ions. Because root phosphate uptake is thermodynamically governed by single-ion chemical activity ($a_i = \gamma_i c_i$) rather than total stoichiometric concentration, we initially evaluated converting measured $P_{\text{CO}_2}$ into orthophosphate activities using the Davies extension of the Debye--Hückel equation (at 25 °C, $A \approx 0.509\ \text{L}^{1/2}\ \text{mol}^{-1/2}$):
 
-To demonstrate that the $P_{	ext{CO}_2}$ extractant adopts the native ionic strength of the soil, we calculate the intrinsic ionic strength ($I$) of the pure extractant. 
+$$\log_{10}(\gamma_z) = -A z^2 \left( \frac{\sqrt{I_s}}{1 + \sqrt{I_s}} - 0.3 I_s \right)$$
 
-According to Henry's Law, the concentration of dissolved $CO_2$ (denoted as $H_2CO_3^*$) is:
-$$[H_2CO_3^*] = K_H \times P_{CO_2}$$
-Given Henry's constant ($K_H \approx 0.034 \text{ M atm}^{-1}$) and $P_{CO_2} = 1 \text{ atm}$, the molarity of dissolved $CO_2$ is approximately $0.034 \text{ M}$.
+coupled with acid--base orthophosphate speciation ($\text{H}_2\text{PO}_4^- \rightleftharpoons \text{HPO}_4^{2-} + \text{H}^+$, $pK_{a2} = 7.20$).
 
-The primary ionic species generated arise from the first dissociation of carbonic acid:
-$$H_2CO_3^* \rightleftharpoons H^+ + HCO_3^-$$
-Using the acid dissociation constant ($K_{a1} = 4.46 \times 10^{-7}$ at 25 °C):
-$$K_{a1} = \frac{[H^+][HCO_3^-]}{[H_2CO_3^*]}$$
-Because $[H^+] \approx [HCO_3^-]$, we can solve for the bicarbonate concentration:
-$$[HCO_3^-] = \sqrt{4.46 \times 10^{-7} \times 0.034} \approx 1.23 \times 10^{-4} \text{ M}$$
+Following a systematic audit of the 30-year STYCS analytical archive, this thermodynamic conversion was deliberately **not** applied in the statistical models, and measured stoichiometric $P_{\text{CO}_2}$ ($\text{mg P kg}^{-1}$) was retained as the operational intensity metric. Four empirical and thermodynamic constraints prevented a defensible activity estimation from the available archive:
 
-The intrinsic ionic strength ($I$) of the extractant is defined as:
-$$I = \frac{1}{2} \sum (C_i z_i^2)$$
-$$I = \frac{1}{2} \left( (1.23 \times 10^{-4} \times (+1)^2) + (1.23 \times 10^{-4} \times (-1)^2) \right) \approx 0.00012 \text{ M}$$
+1. **Incomplete water-extract cation records:** Water-extractable major cations ($\text{Ca}_{\text{H}_2\text{O10}}$, $\text{Mg}_{\text{H}_2\text{O10}}$, $\text{K}_{\text{H}_2\text{O10}}$) were recorded on only 18--23% of plot-years at `ALT`, `ELL`, `OEN`, and `REC`, and were entirely absent ($0/648$ observations) at the acidic sandy site `CAD`. Estimating $I_s$ for `CAD` would therefore require imputing calcareous cross-site medians onto an acidic Fluvisol, introducing severe systematic bias.
+2. **Incompatible extraction dilutions and unmeasured solution species:** The available water-extractable cations were measured in 1:10 deionized water extracts (yielding apparent $I_s \approx 0.65\text{--}1.53\ \text{mM}$ across the four measured sites), which do not match either the pressurized 1:2.5 $\text{CO}_2$-saturated extract (where elevated $p_{\text{CO}_2}$ enhances $\text{Ca(HCO}_3)_2$ dissolution) or in-situ field soil solutions ($I_s \approx 3\text{--}15\ \text{mM}$). Electrical conductivity, major counter-anions ($\text{NO}_3^-$, $\text{SO}_4^{2-}$, $\text{Cl}^-$, $\text{HCO}_3^-$), $\text{Na}^+$, and neutral ion pairs ($\text{CaHPO}_4^0$, $\text{MgHPO}_4^0$) were not measured.
+3. **Small electrostatic correction relative to analytical uncertainty:** Across typical non-saline temperate arable soil solutions ($I_s = 2\text{--}10\ \text{mM}$), the Davies activity coefficient for monovalent $\text{H}_2\text{PO}_4^-$ varies by only $\sim 5\%$ ($\gamma_1 \approx 0.95$ to $0.90$), which lies well within routine analytical repeatability of $P_{\text{CO}_2}$ ($\pm 10\text{--}15\%$) and is minor relative to the 20-fold agronomic range of $P_{\text{CO}_2}$ ($0.1\text{--}2.0\ \text{mg P kg}^{-1}$).
+4. **Rhizosphere buffering of bulk-soil pH speciation:** Although the bulk-solution $\text{H}_2\text{PO}_4^-$ fraction declines 5.8-fold between pH 5.8 (`CAD`, 96.2%) and pH 7.9 (`ALT`, 16.6%), empirical yield and uptake shifts with bulk pH in the STYCS dataset were roughly fourfold weaker than bulk-solution speciation predicts, consistent with active rhizosphere pH buffering by plant roots. Moreover, combining single-ion activities across differently charged orthophosphate species ($a_{\text{H}_2\text{PO}_4^-} + a_{\text{HPO}_4^{2-}}$) does not correspond to a single chemical potential.
 
-This intrinsic ionic strength ($\approx 0.12 \text{ mM}$) is negligible compared to native agricultural soil solutions (which typically range from $10$ to $50 \text{ mM}$). Therefore, the final ionic strength of the $P_{	ext{CO}_2}$ extract is primarily dictated by the dissolved soluble salts of the specific soil being analyzed.
+Retaining measured stoichiometric $P_{\text{CO}_2}$ preserves phenomenological fidelity to the analytical archive while allowing empirical pH and buffering effects to be evaluated transparently through soil covariates and buffering parameters rather than imputed pseudo-activities.
 
-## A.2. Justification for the Davies Equation
+## A.2. Supplementary Materials and Reproducibility
 
-Because the $P_{	ext{CO}_2}$ extract adopts the native ionic composition of the soil, reading the orthophosphate concentrations against an $I=0$ (distilled water) calibration curve introduces systematic error. The fundamental thermodynamic driving force for P-availability is the chemical **activity**, not the stoichiometric concentration. 
+This study was produced using a fully reproducible workflow built with **Quarto**, **R**, and **CmdStan**. All cleaned modeling scripts, Stan model definitions, and analysis workflows used to generate the figures, tables, and statistical results are openly archived in the project repository:
 
-To correct for this, an activity coefficient ($\gamma$) must be applied. While the Pitzer equations are the standard method for high-ionic-strength solutions ($I > 0.5 \text{ M}$, such as the P-AAE10 extractant), the ionic strength of native agricultural soil solutions is typically much lower ($I < 0.1 \text{ M}$). 
-
-In this low-to-moderate ionic strength regime, the **Davies equation** (an empirical extension of the Debye-Hückel theory) is highly accurate and does not require complex, ion-specific interaction parameters. 
-
-The Davies equation calculates the activity coefficient ($\gamma$) as follows:
-$$\log_{10}(\gamma) = -A z^2 \left( \frac{\sqrt{I}}{1 + \sqrt{I}} - 0.3 I \right)$$
-Where:
-* **$A$** is a temperature-dependent constant ($\approx 0.509 \text{ L}^{0.5} \text{mol}^{-0.5}$ for water at 25 °C).
-* **$z$** is the charge of the ion in question (for orthophosphate, $z$ depends on pH, predominantly $-1$ for $H_2PO_4^-$ and $-2$ for $HPO_4^{2-}$).
-* **$I$** is the total ionic strength of the extracted solution, calculated from the measured concentrations of major cations ($Ca^{2+}, Mg^{2+}, K^+$).
-
-## A.3. Implementation of Thermodynamic Correction
-
-To assess the theoretical P-Intensity ($I$) and formulate the Phosphorus Buffering Capacity (PBC), the operationally defined $P_{	ext{CO}_2}$ concentrations are converted to thermodynamic activities using the following sequential steps:
-
-1.  **Determine Total Ionic Strength ($I$):** Using the measured cation concentrations from the extracts.
-    $$I = \frac{1}{2} \left( [K^+] + 4[Ca^{2+}] + 4[Mg^{2+}] + \dots \right)$$
-2.  **Calculate the Activity Coefficient ($\gamma$):** Applying the Davies equation based on the sample's specific $I$.
-3.  **Compute Chemical Activity:**
-    $$\text{Activity} (P) = [P_{CO_2}] \times \gamma$$
-
-By standardizing the measurements to their corrected thermodynamic activity, we remove the analytical bias introduced by varying soil salinity and pedoclimatic history, allowing for an absolute comparison of P-Intensity across all STYCS experimental sites.
-## A.4 Supplementary Materials and Reproducibility
-
-This Master's thesis was produced using a fully reproducible workflow with the **Quarto** publishing system. All data, R scripts, and analytical notebooks used to generate the figures, tables, and results presented in this work are openly available.
-
-The complete project can be cloned from the author's GitHub repository, which contains the raw data, the R code for the kinetic and statistical models, and the Quarto source files.
-
-**GitHub Repository URL:** [**\[https://github.com/ptochosgeorgos/Article-P-desorption-kinetics\]**](https://github.com/ptochosgeorgos/Article-P-desorption-kinetics)
-
-A rendered version of the full project, including the analytical notebooks that document the development process, is also available as a GitHub Pages website at the following URL:
-
-**GitHub Pages Site URL:** [**\[https://ptochosgeorgos.github.io/Article-P-desorption-kinetics/\]**](https://ptochosgeorgos.github.io/Article-P-desorption-kinetics/)
-
-
-
-This approach ensures full transparency and allows for the complete replication of the findings presented in this thesis.
+* **GitHub Repository:** [https://github.com/ptochosgeorgos/Article-P-desorption-kinetics](https://github.com/ptochosgeorgos/Article-P-desorption-kinetics)
+* **Rendered Documentation:** [https://ptochosgeorgos.github.io/Article-P-desorption-kinetics/](https://ptochosgeorgos.github.io/Article-P-desorption-kinetics/)

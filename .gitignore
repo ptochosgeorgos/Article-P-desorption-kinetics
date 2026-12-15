@@ -57,6 +57,8 @@ Thumbs.db
 # ===================================================
 /docs/
 /models_clean/
+/models_hill/
+/models_pnorm/
 .positai
 data/results_coefficient_analysis
 
